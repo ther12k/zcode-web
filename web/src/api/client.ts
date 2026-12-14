@@ -25,6 +25,9 @@ export type Health = {
   activeJobs: number;
   maxJobs: number;
   authRequired: boolean;
+  /** ZWUI-088: which UI surface the server is serving — absent on older
+      servers. `serving` differs from `requested` when web/dist is missing. */
+  ui?: { requested: string; serving: "modern" | "legacy"; buildPresent: boolean; warning: string | null };
 };
 
 export type AppConfig = {

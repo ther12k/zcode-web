@@ -7,7 +7,7 @@ import { createServer as createHttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, symlinkSync, unlinkSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, symlinkSync, unlinkSync, readFileSync, cpSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1567,6 +1567,152 @@ describe("ZWUI-072d preview snapshots", () => {
     writeFileSync(join(proj, "index.html"), ORIGINAL);
     const third = await build();
     assert.equal(third.snapshotId, first.snapshotId, "identical content maps to the original id");
+  });
+});
+
+// ---- ZWUI-088: the UI surface on the wire is REPORTED, never substituted
+// silently. The default mode with no web/dist used to fall back to the legacy
+// page with no log line and no health field. Each case boots a RELOCATED copy
+// of server/ + public/ so web/dist is exactly what the case says — the result
+// does not depend on whether this checkout (or CI) has a built frontend. ----
+describe("ZWUI-088 served-UI status (web/dist fallback)", () => {
+  const uiAuth = { authorization: `Bearer ${TOKEN}` };
+  const booted = [];
+
+  // relocate the server under a fresh root and boot it; the child's complete
+  // stdout + stderr is captured for the boot-log assertions
+  async function bootRelocated(port, env = {}) {
+    const root = mkdtempSync(join(tmpdir(), "zc-ui-"));
+    cpSync(join(SERVER_ROOT, "server"), join(root, "server"), { recursive: true });
+    cpSync(join(SERVER_ROOT, "public"), join(root, "public"), { recursive: true });
+    mkdirSync(join(root, "home"), { recursive: true });
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(root, "server", "index.js")], {
+      env: {
+        ...process.env,
+        // the default is STATED, not inherited: a ZCODE_UI=legacy in the
+        // parent environment would turn the "missing build" cases into
+        // deliberate rollbacks (no warning) and test something else entirely
+        ZCODE_UI: "modern",
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: TOKEN,
+        ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "scripts", "fake-cli.mjs"),
+        ZCODE_WORKSPACE_ROOT: root,
+        ZCODE_HOME: join(root, "home"),
+        ...env,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let log = "";
+    proc.stdout.on("data", (c) => { log += c; });
+    proc.stderr.on("data", (c) => { log += c; });
+    const base = `http://127.0.0.1:${port}`;
+    booted.push({ proc, root });
+    await waitForVerifiedServer(proc, base, nonce, 10_000, "bootRelocated");
+    return { base, root, log: () => log };
+  }
+
+  // the boot summary ends with the `auth` line; judging the lines before it
+  // only once it has arrived makes both the positive and the "no warning"
+  // assertions meaningful
+  async function bootLog(ui) {
+    for (let i = 0; i < 80 && !ui.log().includes("auth      :"); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return ui.log();
+  }
+
+  after(async () => {
+    for (const { proc } of booted) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGTERM");
+        await new Promise((res) => proc.once("exit", res));
+      }
+    }
+    for (const { root } of booted) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("a missing web/dist is reported: boot warning, /api/health, and the legacy page on the wire", async () => {
+    const ui = await bootRelocated(PORT + 11);
+    // the wire: the root is answered by the LEGACY page, not the SPA shell
+    const page = await fetch(`${ui.base}/`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.ok(html.includes('<div id="app">'), "the rollback surface is what is served");
+    assert.ok(!html.includes('<div id="root">'), "not the modern shell");
+    // …and the legacy surface has no SPA fallback, so modern deep links (a
+    // bookmark, a reload on /w/<project>/s/<session>) are a bare 404 for as
+    // long as the fallback is in effect — recorded as a consequence of the
+    // substitution, not as desired behavior
+    assert.equal((await fetch(`${ui.base}/w/demo`)).status, 404);
+    // the boot summary says so
+    const log = await bootLog(ui);
+    assert.match(log, /ui        : legacy/, "the boot summary names the served surface");
+    assert.match(log, /WARNING   : [^\n]*web\/dist[^\n]*legacy/i, "…with a warning that names the cause");
+    // and so does health — without turning `ok` into an outage
+    const r = await fetch(`${ui.base}/api/health`, { headers: uiAuth });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.ok, true, "a missing UI build is degraded, not down");
+    assert.equal(j.ui.requested, "modern");
+    assert.equal(j.ui.serving, "legacy");
+    assert.equal(j.ui.buildPresent, false);
+    assert.match(j.ui.warning, /web\/dist/, "the warning names what is missing");
+    assert.match(j.ui.warning, /npm --prefix web run build/, "…and how to fix it");
+    // the new field sits with the rest of health: behind the bearer token
+    assert.equal((await fetch(`${ui.base}/api/health`)).status, 401);
+  });
+
+  it("a build that appears later is served on the next request, and health follows the wire", async () => {
+    const ui = await bootRelocated(PORT + 12);
+    const health = async () => (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.equal((await health()).ui.serving, "legacy", "starts on the reported fallback");
+
+    const dist = join(ui.root, "web", "dist");
+    mkdirSync(join(dist, "assets"), { recursive: true });
+    writeFileSync(join(dist, "index.html"), '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/app-abc123.js"></script></body></html>');
+    writeFileSync(join(dist, "assets", "app-abc123.js"), "export const built = true;\n");
+
+    // no restart: the next deep link is the modern shell
+    const shell = await (await fetch(`${ui.base}/w/demo`)).text();
+    assert.ok(shell.includes('<div id="root">'), "the build is picked up without a restart");
+    assert.equal((await health()).ui.serving, "modern", "health reports what the wire now serves");
+    assert.equal((await health()).ui.buildPresent, true);
+    assert.equal((await health()).ui.warning, null);
+    // the modern static contract that the fallback used to hide from view
+    const asset = await fetch(`${ui.base}/assets/app-abc123.js`);
+    assert.equal(asset.status, 200);
+    assert.equal(asset.headers.get("content-type"), "text/javascript; charset=utf-8");
+    assert.equal(asset.headers.get("cache-control"), "public, max-age=31536000, immutable", "hashed assets are immutable");
+    assert.equal((await fetch(`${ui.base}/assets/missing.js`)).status, 404, "an absent hashed asset is a real 404, never the SPA shell");
+
+    // …and the reverse: a build that goes away returns to the REPORTED fallback
+    rmSync(dist, { recursive: true, force: true });
+    const back = await health();
+    assert.equal(back.ui.serving, "legacy");
+    assert.equal(back.ui.buildPresent, false);
+    assert.match(back.ui.warning, /web\/dist/);
+  });
+
+  it("ZCODE_UI=legacy is an explicit rollback: the legacy page, and no warning", async () => {
+    const ui = await bootRelocated(PORT + 13, { ZCODE_UI: "legacy" });
+    const j = await (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.deepEqual(j.ui, { requested: "legacy", serving: "legacy", buildPresent: false, warning: null });
+    const log = await bootLog(ui);
+    assert.match(log, /ui        : legacy/, "still named in the boot summary");
+    assert.doesNotMatch(log, /WARNING/, "a deliberate rollback is not a fault");
+    assert.ok((await (await fetch(`${ui.base}/`)).text()).includes('<div id="app">'));
+  });
+
+  it("an unrecognized ZCODE_UI value is reported instead of silently serving the legacy page", async () => {
+    const ui = await bootRelocated(PORT + 14, { ZCODE_UI: "modren" }); // the typo
+    const j = await (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.equal(j.ui.requested, "modren", "the operator sees what was actually set");
+    assert.equal(j.ui.serving, "legacy");
+    assert.match(j.ui.warning, /ZCODE_UI/, "the warning points at the variable");
+    assert.match(await bootLog(ui), /WARNING   : [^\n]*ZCODE_UI/);
   });
 });
 
