@@ -1681,6 +1681,36 @@ const server = createServer(async (req, res) => {
   }
 });
 
+// ZWUI-091: SIGTERM / SIGINT stop the server cleanly and promptly. Attaching
+// a signal listener replaces Node's default "terminate now" — and as PID 1 in
+// a container there is no default at all. With the agent engine the job
+// manager installs one (to dispose its hosts) and the process then kept
+// listening until the service manager killed it: the live unit's stop timeout
+// is 20s, so every restart ended in SIGKILL. With the prompt engine in a
+// container, SIGTERM was ignored outright. Shutdown is explicit here: stop
+// accepting, end in-flight jobs (connected streams still get the terminal
+// event), dispose the hosts, exit.
+let stopping = false;
+function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`\n${signal}: stopping zcode-web`);
+  server.close();
+  // the exit does not depend on every child cooperating
+  const failsafe = setTimeout(() => process.exit(0), 5_000);
+  jobs.shutdown()
+    // let the terminal events reach their sockets before the sockets go
+    .then(() => new Promise((r) => setTimeout(r, 150)))
+    .catch((e) => console.error(`  shutdown  : ${e?.message || e}`))
+    .then(() => {
+      clearTimeout(failsafe);
+      server.closeAllConnections?.();
+      process.exit(0);
+    });
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
 server.listen(PORT, HOST, () => {
   const cli = cliStatus();
   const runtime = cliRuntimeStatus();

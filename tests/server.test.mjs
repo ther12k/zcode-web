@@ -2262,3 +2262,140 @@ describe("user input resolve route (prompt engine)", () => {
     assert.equal(unknown.status, 404);
   });
 });
+
+// ---- ZWUI-091: a stop signal ends the server cleanly ---------------------
+// A signal listener replaces Node's default "terminate now" (and as PID 1 in
+// a container there is no default at all). With the agent engine the process
+// used to keep listening until the service manager killed it; with the prompt
+// engine a SIGTERM dropped it on the spot — CLI children left running, the
+// connected stream left without a verdict. Each case boots a RELOCATED copy
+// of the server, holds a run with a stream attached, sends SIGTERM and judges
+// what the stream saw and how the process ended.
+describe("ZWUI-091 clean shutdown", async () => {
+  const { cpSync, readdirSync } = await import("node:fs");
+  const auth = { authorization: `Bearer ${TOKEN}` };
+  const booted = [];
+
+  const until = async (fn, ms, what) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.fail(`timeout waiting for ${what}`);
+  };
+
+  // processes that inherited the case's tag — i.e. this server and whatever
+  // it spawned. Read after the server is gone: anything left is an orphan.
+  const tagged = (tag) => readdirSync("/proc")
+    .filter((name) => /^\d+$/.test(name))
+    .filter((pid) => {
+      try { return readFileSync(`/proc/${pid}/environ`, "utf8").includes(tag); } catch { return false; }
+    });
+
+  async function bootHeld(engine, port) {
+    const root = mkdtempSync(join(tmpdir(), "zc-stop-"));
+    cpSync(join(SERVER_ROOT, "server"), join(root, "server"), { recursive: true });
+    cpSync(join(SERVER_ROOT, "public"), join(root, "public"), { recursive: true });
+    mkdirSync(join(root, "home", "provider"), { recursive: true });
+    mkdirSync(join(root, "home", "cli"), { recursive: true });
+    writeFileSync(join(root, "home", "cli", "config.json"), readFileSync(join(SERVER_ROOT, "tests", "fixtures", "cli-config.json")));
+    writeFileSync(join(root, "home", "provider", "zcode-builtin.json"), "{}");
+    const tag = `zc-stop-${randomUUID()}`;
+    const proc = spawn(process.execPath, [join(root, "server", "index.js")], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: TOKEN,
+        ZCODE_INSTANCE_ID: tag,
+        ZCODE_WORKSPACE_ROOT: root,
+        ZCODE_HOME: join(root, "home"),
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(root, "home", "provider", "zcode-builtin.json"),
+        ZC_STOP_TEST_TAG: tag,
+        ...(engine === "agent"
+          ? {
+            ZCODE_BRIDGE_ENGINE: "agent",
+            ZCODE_CLI_ENTRY: join(SERVER_ROOT, "tests", "fixtures", "fake-agent-server.mjs"),
+            FAKE_SCENARIO: "hold",
+          }
+          : {
+            ZCODE_CLI_ENTRY: join(SERVER_ROOT, "scripts", "fake-cli.mjs"),
+            FAKE_MODE: "slow",
+            FAKE_DELAY_MS: "8000",
+          }),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    booted.push({ proc, root });
+    const base = `http://127.0.0.1:${port}`;
+    await waitForVerifiedServer(proc, base, tag, 10_000, "bootHeld");
+    return { proc, base, root, tag };
+  }
+
+  after(async () => {
+    const { once } = await import("node:events");
+    const { rmSync } = await import("node:fs");
+    for (const { proc, root } of booted) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        await once(proc, "exit").catch(() => {});
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  async function holdThenStop(engine, port) {
+    const { once } = await import("node:events");
+    const { proc, base, root, tag } = await bootHeld(engine, port);
+    const accepted = await (await fetch(`${base}/api/chat`, {
+      method: "POST", headers: auth, body: JSON.stringify({ text: "hold this while the server stops", cwd: root, mode: "plan" }),
+    })).json();
+    assert.ok(accepted.jobId, `the chat was accepted (${JSON.stringify(accepted)})`);
+
+    // a page is watching: an SSE stream on the job
+    const res = await fetch(`${base}/api/events/${accepted.jobId}`, { headers: auth });
+    assert.equal(res.status, 200);
+    let stream = "";
+    const reader = res.body.getReader();
+    // a server that simply dies drops the socket: that is a finding, not an
+    // unhandled rejection — the assertions below judge what arrived
+    const reading = (async () => {
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        stream += decoder.decode(value);
+      }
+    })().catch(() => {});
+    await until(() => stream.includes('"turn.started"'), 10_000, "the run to start on the stream");
+
+    const started = Date.now();
+    const exited = once(proc, "exit");
+    proc.kill("SIGTERM");
+    let watchdog;
+    const [code, signal] = await Promise.race([
+      exited,
+      new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error("the server did not exit on SIGTERM")), 8_000); }),
+    ]).finally(() => clearTimeout(watchdog));
+    await reading;
+    return { code, signal, elapsed: Date.now() - started, stream, tag };
+  }
+
+  for (const [engine, port] of [["agent", PORT + 15], ["prompt", PORT + 16]]) {
+    it(`SIGTERM stops a ${engine}-engine server promptly, and its run ends with a verdict`, async () => {
+      const { code, signal, elapsed, stream, tag } = await holdThenStop(engine, port);
+      assert.equal(signal, null, "it exits by itself — nothing has to kill it");
+      assert.equal(code, 0);
+      assert.ok(elapsed < 5_000, `stopped in ${elapsed}ms`);
+      const events = stream.split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+      const done = events.find((e) => e.kind === "done");
+      assert.ok(done, "the connected stream received a terminal event");
+      assert.equal(done.status, "cancelled");
+      assert.equal(events.at(-1).kind, "done", "the terminal event is the last thing on the stream");
+      // nothing the server started is left running behind it
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(tagged(tag), [], "no orphaned CLI or agent-server process");
+    });
+  }
+});
