@@ -1599,6 +1599,10 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   const wsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-ws");
   const sid = "sess_hidden_poll_000000000000000000000000";
   const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  // the e2e server reads this file while the suite runs; a write landing on
+  // an in-flight read used to fail at once with "database is locked" (4 of 5
+  // full runs) — wait for the reader instead
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1607,6 +1611,7 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   const dbFile = join(dbDir, "db.sqlite");
   const seedText = (text: string) => {
     const conn = new DatabaseSync(dbFile);
+    conn.exec("PRAGMA busy_timeout = 5000");
     conn.exec(`DELETE FROM part WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM message WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM session WHERE id = '${sid}'`);
