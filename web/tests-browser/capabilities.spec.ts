@@ -87,6 +87,7 @@ test("search finds message content through the sidecar index", async ({ page }) 
   const dbDir = join(REPO, ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
   const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  db.exec("PRAGMA busy_timeout = 5000"); // the e2e server reads this file while the suite runs
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -122,6 +123,7 @@ test("goal card and worked-time chip render from real session_target/turn_usage 
   const dbDir = join(REPO, ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
   const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  db.exec("PRAGMA busy_timeout = 5000"); // the e2e server reads this file while the suite runs
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
