@@ -99,6 +99,7 @@ UI (`+ project`) or `git clone` into the volume.
 | `ZCODE_ENABLE_FILES` | `0` | Read-only file list/read API for the Code inspector |
 | `ZCODE_ENABLE_GIT` | `0` | Read-only git status/diff API for the Changes inspector and branch chip |
 | `ZCODE_ENABLE_PREVIEW` | `0` (+ `ZCODE_PREVIEW_ORIGIN`) | Static script-stripped snapshot preview |
+| `ZCODE_UI` | `modern` | UI surface: `modern` = the built Vite app in `web/dist`, `legacy` = the vanilla UI in `public/`. With no `web/dist` in `modern` mode the legacy UI is served instead, and the fallback is reported in the boot log and in `/api/health` (`ui.warning`) |
 
 ### Headless model config (`~/.zcode/cli/config.json`)
 
@@ -151,7 +152,7 @@ flag-gated and restricted to allowed roots.
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/bootstrap` | Public: `{authRequired, serverVersion}` — lets a client learn the auth contract before it has a token |
-| GET | `/api/health` | CLI bundle/db/runtime presence, provider config, job slots |
+| GET | `/api/health` | CLI bundle/db/runtime presence, provider config, job slots, which UI is served (`ui`) |
 | GET | `/api/config` | UI bootstrap (modes, allowed roots, auth required) |
 | GET/POST | `/api/projects` | List / create project dirs under the workspace root |
 | GET | `/api/models` | Available model providers from the CLI configuration |
@@ -179,7 +180,7 @@ flag-gated and restricted to allowed roots.
 | GET | `/api/files/:path` | Read a text file inside an allowed root |
 | GET | `/api/git/status?cwd=…` | Branch + porcelain status (`ZCODE_ENABLE_GIT=1`) |
 | GET | `/api/git/diff?cwd=&path=` | Unified diff for one file |
-| GET | `/api/preview/capability` | Whether static preview is on (`ZCODE_ENABLE_PREVIEW=1`) |
+| GET | `/api/preview/capability` | Whether static preview is on (`ZCODE_ENABLE_PREVIEW=1` and `ZCODE_PREVIEW_ORIGIN`) |
 | POST | `/api/preview/build` | Build a script-stripped static snapshot of a project |
 | GET | `/api/preview/:id/:asset` | Serve snapshot assets (isolated, no scripts) |
 

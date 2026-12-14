@@ -7,7 +7,8 @@
     "db": { "path": "/home/u/.zcode/cli/db/db.sqlite", "present": true, "driver": "n/a (node server)" },
     "providerConfigured": true,
     "workspaceRoot": "/home/u/Workspace",
-    "activeJobs": 0, "maxJobs": 3, "authRequired": true
+    "activeJobs": 0, "maxJobs": 3, "authRequired": true,
+    "ui": { "requested": "modern", "serving": "modern", "buildPresent": true, "warning": null }
   },
   "GET /api/config": {
     "authRequired": true,

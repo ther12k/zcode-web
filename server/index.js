@@ -229,6 +229,23 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
+// ZWUI-088: which UI surface is on the wire. Resolved per call, never cached
+// at boot — serveStatic re-checks the build on every request, so a verdict
+// frozen at startup would stop describing the wire as soon as web/dist
+// appears or disappears (the server picks that up without a restart).
+function uiStatus() {
+  const buildPresent = existsSync(join(WEB_DIST, "index.html"));
+  const serving = UI_MODE === "modern" && buildPresent ? "modern" : "legacy";
+  let warning = null;
+  if (UI_MODE !== "modern" && UI_MODE !== "legacy") {
+    warning = `unknown ZCODE_UI "${UI_MODE}" — serving the legacy UI (expected "modern" or "legacy")`;
+  } else if (UI_MODE === "modern" && !buildPresent) {
+    warning = `web/dist not found at ${WEB_DIST} — serving the LEGACY UI instead of the modern one. `
+      + `Build it: npm --prefix web run build (picked up on the next request; no restart needed)`;
+  }
+  return { requested: UI_MODE, serving, buildPresent, warning };
+}
+
 function serveStatic(res, pathname) {
   const serveFile = (file, cache = "no-store") => {
     res.writeHead(200, {
@@ -239,7 +256,7 @@ function serveStatic(res, pathname) {
     res.end(readFileSync(file));
   };
 
-  if (UI_MODE === "modern" && existsSync(join(WEB_DIST, "index.html"))) {
+  if (uiStatus().serving === "modern") {
     // hashed Vite assets are content-addressed → immutable caching
     const assetsDir = join(WEB_DIST, "assets");
     if (pathname.startsWith("/assets/")) {
@@ -589,6 +606,10 @@ async function handleApi(req, res, url) {
       activeJobs: jobs.activeCount,
       maxJobs: config.maxJobs,
       authRequired: Boolean(TOKEN),
+      // ZWUI-088: which UI surface is actually served — a default-mode server
+      // with no web/dist falls back to the legacy page, and that substitution
+      // must be visible to an operator, not inferred from the page they get
+      ui: uiStatus(),
     });
   }
 
@@ -1690,5 +1711,10 @@ server.listen(PORT, HOST, () => {
   console.log(`  zcode home: ${config.zcodeHome}`);
   console.log(`  sessions db: ${cli.dbPath} (${cli.dbPresent ? "found" : "not yet created"})`);
   console.log(`  workspace : ${WORKSPACE_ROOT}`);
+  // ZWUI-088: name the UI surface actually served — a default-mode server
+  // with no web/dist used to fall back to the legacy page with nothing logged
+  const ui = uiStatus();
+  console.log(`  ui        : ${ui.serving}${ui.serving === "modern" ? ` (${WEB_DIST})` : ""}`);
+  if (ui.warning) console.log(`  WARNING   : ${ui.warning}`);
   console.log(`  auth      : ${TOKEN ? "bearer token required" : "OPEN (set ZCODE_WEB_TOKEN!)"}`);
 });

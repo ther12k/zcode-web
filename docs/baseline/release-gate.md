@@ -19,7 +19,7 @@ Recorded: 2026-09-12. Commit under evidence: see git log at the time of writing.
 1. Build: `docker compose -f docker-compose.host.yml build` (or the volume variant).
 2. Configure: `.env` with `ZCODE_WEB_TOKEN`, `HOST_HOME`/`HOST_UID`/`HOST_GID` (host-share) or defaults.
 3. Up: `docker compose -f docker-compose.host.yml up -d`.
-4. Verify: `GET /api/health` with bearer → `ok:true`, `cli.present:true`, `providerConfigured:true`; open `/` → modern UI.
+4. Verify: `GET /api/health` with bearer → `ok:true`, `cli.present:true`, `providerConfigured:true`, `ui.serving:"modern"` (a missing `web/dist` reports `"legacy"` with a `ui.warning` — the page you land on is not proof); open `/` → modern UI.
 5. Smoke: send one message in a scratch project; confirm streamed reply + session row in sidebar.
 
 ## Rollback runbook (rehearsed)
