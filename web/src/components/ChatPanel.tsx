@@ -300,6 +300,10 @@ export function ChatPanel({
       .catch(() => {});
     return () => { alive = false; };
   }, [syncTick]);
+  // ZWUI-090: a run the server stopped knowing ends without an outcome — the
+  // persisted conversation is the record of what was saved, so refresh it now
+  // rather than on the next background tick
+  useEffect(() => { if (run.jobLost) setSyncTick((t) => t + 1); }, [run.jobLost]);
   // desktop↔web sync: both apps write the same session store, so pull the
   // transcript fresh when the tab becomes visible again (e.g. the ZCode app
   // continued the session meanwhile). Skipped while a run is attached here —
@@ -710,10 +714,12 @@ export function ChatPanel({
     }
   }, [sessionId, loadingOlder, history.turns.length, client, onNotify]);
 
+  // ZWUI-090: no job-id guard here — a stop requested while the submission
+  // is still in flight is remembered by the run manager and issued the moment
+  // the job exists (it used to be dropped, and the turn ran to its end)
   const stopRun = useCallback(() => {
-    if (!run.jobId) return;
     runs.cancelRun(`${cwd}::${runKey}`);
-  }, [run.jobId, cwd, runKey]);
+  }, [cwd, runKey]);
   stopRunRef.current = stopRun;
 
   useEffect(() => {
@@ -1160,6 +1166,13 @@ export function ChatPanel({
     );
   }, [run.phase, run.answer, run.submittedAt, history.turns]);
 
+  // ZWUI-090: a run stopped before it produced anything still has to say so.
+  // The live block is normally kept alive by its content (answer, reasoning,
+  // steps); without this, a stop pressed during the first seconds — thinking,
+  // or before the turn even started — left the prompt on screen with nothing
+  // after it, as if the message had never run.
+  const stoppedEmpty = run.phase === "cancelled" && !localBusy && !run.answer && !run.reasoning && liveTools.length === 0;
+
   const empty = !sessionId && !history.turns.length && !run.answer && run.phase === "idle";
 
   // transport label under the composer — separate from run phase: a run can
@@ -1480,7 +1493,7 @@ export function ChatPanel({
             above) drops its duplicated content — the persisted turn owns the
             byline, footer and details now. Failures never fold: the error and
             its retry must stay visible */ }
-        {(run.answer || run.reasoning || localBusy || run.error || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error) && (
+        {(run.answer || run.reasoning || localBusy || run.error || stoppedEmpty || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error) && (
           <article className="agent-message">
             <div className="agent-byline">
               {/* no sender name — the chip carries only LIVE state:
@@ -1494,9 +1507,12 @@ export function ChatPanel({
                     : run.phase}
                 </span>
               )}
-              <button className="message-details-toggle" onClick={() => setDetailsHidden((v) => !v)} aria-expanded={!detailsHidden}>
-                {detailsHidden ? <Eye size={12} /> : <EyeOff size={12} />}<span>{detailsHidden ? "Details" : "Hide"}</span>
-              </button>
+              {/* nothing to show or hide for a run that was stopped empty */}
+              {!stoppedEmpty && (
+                <button className="message-details-toggle" onClick={() => setDetailsHidden((v) => !v)} aria-expanded={!detailsHidden}>
+                  {detailsHidden ? <Eye size={12} /> : <EyeOff size={12} />}<span>{detailsHidden ? "Details" : "Hide"}</span>
+                </button>
+              )}
             </div>
             {/* interactions waiting on the user outrank everything else in
                 the turn — always visible, never folded into details */}

@@ -14,8 +14,11 @@
 //  - acceptance rekeys `new:<nonce>` entries to their created session (with
 //    an alias so a mounted panel does not lose its run mid-navigation)
 //  - terminal runs are retained briefly for status/replay, then evicted
+//  - a run always reaches an end (ZWUI-090): a job the server stops knowing,
+//    or one it stops answering for, ends as "lost" instead of staying busy
+//    until the tab is reloaded
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type { StoredEvent, RunState } from "./run";
 import { runReducer, initialRun, isTerminal } from "./run";
 import { StreamController } from "./stream";
@@ -36,7 +39,6 @@ type RunEntry = {
   client: ApiClient | null;
   controller: StreamController | null;
   poll: ReturnType<typeof setInterval> | null;
-  pollStop: ReturnType<typeof setTimeout> | null;
   request: Submission | null;
   listeners: Set<() => void>;
   gcTimer: ReturnType<typeof setTimeout> | null;
@@ -44,6 +46,9 @@ type RunEntry = {
   rekeyed: boolean;
   /** alias keys that still map to this entry while subscribers hold them */
   aliases: Set<RunKey>;
+  /** ZWUI-090: Stop pressed while the submission was still in flight — there
+      was no job to cancel yet, so the stop waits for the job id */
+  stopRequested: boolean;
 };
 
 const entries = new Map<RunKey, RunEntry>();
@@ -59,9 +64,9 @@ function entry(key: RunKey): RunEntry {
   if (!e) {
     e = {
       run: initialRun(),
-      client: null, controller: null, poll: null, pollStop: null,
+      client: null, controller: null, poll: null,
       request: null, listeners: new Set(), gcTimer: null, rekeyed: false,
-      aliases: new Set(),
+      aliases: new Set(), stopRequested: false,
     };
     entries.set(key, e);
     evictIfNeeded();
@@ -81,7 +86,6 @@ function evictIfNeeded() {
 function destroy(key: RunKey, e: RunEntry) {
   e.controller?.close();
   if (e.poll) clearInterval(e.poll);
-  if (e.pollStop) clearTimeout(e.pollStop);
   if (e.gcTimer) clearTimeout(e.gcTimer);
   entries.delete(key);
   // ZWUI-072: alias keys pointed at this very entry — leaving them in the
@@ -130,6 +134,10 @@ function dispatch(key: RunKey, e: RunEntry, action: Parameters<typeof runReducer
     e.run = after;
   }
   if (isTerminal(e.run.phase)) scheduleEviction(key, e);
+  // ZWUI-090: the entry just left its terminal state (a new job was adopted
+  // or submitted on this conversation) — a retention timer armed for the
+  // PREVIOUS run must not destroy this one when it fires
+  else cancelEviction(e);
   maybeRekey(key, e);
   notify(e);
 }
@@ -147,11 +155,19 @@ function maybeRekey(key: RunKey, e: RunEntry) {
   if (target !== key) rekeyRun(key, target);
 }
 
+function cancelEviction(e: RunEntry) {
+  if (!e.gcTimer) return;
+  clearTimeout(e.gcTimer);
+  e.gcTimer = null;
+}
+
 function scheduleEviction(key: RunKey, e: RunEntry) {
   if (e.gcTimer) return;
   e.gcTimer = setTimeout(() => {
     e.gcTimer = null;
-    if (e.listeners.size === 0) destroy(key, e);
+    // only a finished, unwatched run is reclaimable — re-checked here because
+    // the entry may have been reused between arming and firing
+    if (e.listeners.size === 0 && isTerminal(e.run.phase)) destroy(key, e);
   }, TERMINAL_RETENTION_MS);
 }
 
@@ -159,7 +175,17 @@ function scheduleEviction(key: RunKey, e: RunEntry) {
 
 function stopPolling(e: RunEntry) {
   if (e.poll) { clearTimeout(e.poll); e.poll = null; }
-  if (e.pollStop) { clearTimeout(e.pollStop); e.pollStop = null; }
+}
+
+// ZWUI-090: a run can only be followed through its job. Once the server stops
+// knowing the job (it restarted, or let the record go) or stops answering for
+// good, polling and reconnects end here and the view is told why — instead of
+// showing "working" until the tab is reloaded.
+function loseJob(key: RunKey, e: RunEntry, jobId: string, error: string) {
+  e.controller?.close();
+  e.controller = null;
+  stopPolling(e);
+  dispatch(key, e, { type: "job-lost", jobId, error });
 }
 
 function startTransport(key: RunKey, e: RunEntry, jobId: string) {
@@ -179,6 +205,10 @@ function startTransport(key: RunKey, e: RunEntry, jobId: string) {
   // adapts to transport health — a detached stream (network blip, ticket
   // churn) polls tight so a finished run never looks busy for a full 5s+.
   stopPolling(e);
+  // consecutive "job not found" answers with no stream open to contradict them
+  let notFound = 0;
+  // when the current streak of failed polls began (0: the server answered)
+  let failingSince = 0;
   const pollOnce = async () => {
     if (e.run.jobId !== jobId) { stopPolling(e); return; }
     try {
@@ -187,13 +217,38 @@ function startTransport(key: RunKey, e: RunEntry, jobId: string) {
       // identity is re-checked after every await, and the action carries
       // the job id so the reducer rejects stale applications regardless
       if (e.run.jobId !== jobId) return;
+      if (isTerminal(e.run.phase)) { stopPolling(e); return; }
+      notFound = 0;
+      failingSince = 0;
       dispatch(key, e, { type: "job-status", jobId, status: st.status as never });
       if (["succeeded", "failed", "cancelled", "timeout"].includes(st.status)) { stopPolling(e); return; }
-    } catch { /* transient */ }
+    } catch (err) {
+      if (e.run.jobId !== jobId) return;
+      if (isTerminal(e.run.phase)) { stopPolling(e); return; }
+      if (err instanceof ApiError && err.status === 404 && !e.run.streamAttached) {
+        notFound += 1;
+        // three in a row: one answer could be a proxy hiccup, the server
+        // itself saying it three times is a job that is gone
+        if (notFound >= JOB_GONE_POLLS) return loseJob(key, e, jobId, JOB_GONE_MESSAGE);
+      } else {
+        notFound = 0;
+      }
+      // a rejected token is an answer, just not one about the job: the view
+      // has its own auth flow, and the run keeps waiting like it always did
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        // keep waiting
+      } else {
+        failingSince ||= Date.now();
+        // measured in FAILED polls, not elapsed time: a tab asleep for an hour
+        // wakes to a healthy job, and a deployment with a longer job timeout
+        // keeps being followed — only a server that has not answered this
+        // long is given up on
+        if (Date.now() - failingSince >= POLL_GIVE_UP_MS) return loseJob(key, e, jobId, NO_ANSWER_MESSAGE);
+      }
+    }
     e.poll = setTimeout(pollOnce, controller.attached ? POLL_MS : RUN_DETACHED_POLL_MS);
   };
   e.poll = setTimeout(pollOnce, POLL_MS);
-  e.pollStop = setTimeout(stopPolling, 17 * 60_000, e);
 }
 
 // ---- public API ----
@@ -202,6 +257,11 @@ const RUN_POLL_MS = 5000;
 // tight reconciliation while the SSE transport is down — caps how long a
 // finished run can still look busy to the user
 const RUN_DETACHED_POLL_MS = 1200;
+const JOB_GONE_POLLS = 3;
+// how long the reconciliation keeps retrying a server that fails every poll
+const POLL_GIVE_UP_MS = 17 * 60_000;
+const JOB_GONE_MESSAGE = "The server lost track of this run — it may have restarted. Check the conversation for what was saved.";
+const NO_ANSWER_MESSAGE = `The server has not answered for ${POLL_GIVE_UP_MS / 60_000} minutes, so this page stopped waiting for this run. Check the conversation for what was saved.`;
 /** Test hook — the reconciliation cadence is data-independent. */
 export function __setPollIntervalForTests(ms: number) {
   POLL_MS = ms;
@@ -256,6 +316,17 @@ export function lastSubmission(key: RunKey): Submission | null {
 
 export function cancelRun(key: RunKey) {
   const e = entry(key);
+  if (e.run.phase === "submitting") {
+    // ZWUI-090: the POST is still in flight — there is no job to stop yet.
+    // The stop used to be dropped here and the turn ran to its end; it is
+    // remembered instead and issued the moment the job id arrives.
+    e.stopRequested = true;
+    return;
+  }
+  cancelEntry(e);
+}
+
+function cancelEntry(e: RunEntry) {
   if (!e.run.jobId || !e.client) return;
   void e.client.cancel(e.run.jobId).catch(() => { /* the poll/stream will report */ });
 }
@@ -269,6 +340,7 @@ export async function submitRun(key: RunKey, submission: Submission, client: Api
   if (isRunBusy(key)) return;
   e.client = client;
   e.request = submission;
+  e.stopRequested = false;
   dispatch(key, e, { type: "submit", requestId: submission.requestId, text: submission.text });
   // stop any previous stream attached to THIS conversation entry
   e.controller?.close();
@@ -291,7 +363,15 @@ export async function submitRun(key: RunKey, submission: Submission, client: Api
     dispatch(key, e, { type: "accepted", jobId: accepted.jobId, sessionId: accepted.sessionId ?? submission.sessionId });
     callbacks.onAccepted?.(accepted, submission);
     startTransport(key, e, accepted.jobId);
+    // a stop that could not be issued during submission goes out now, before
+    // the turn has had time to do anything (the entry is addressed directly:
+    // acceptance may already have rekeyed it away from `key`)
+    if (e.stopRequested) {
+      e.stopRequested = false;
+      cancelEntry(e);
+    }
   } catch (err) {
+    e.stopRequested = false;
     dispatch(key, e, { type: "submit-failed", error: err instanceof Error ? err.message : String(err) });
     callbacks.onFailed?.(err instanceof Error ? err.message : String(err), submission);
   }

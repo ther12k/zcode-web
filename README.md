@@ -192,6 +192,11 @@ flag-gated and restricted to allowed roots.
   regular error event in the chat (and the reset time is in the message).
 - **`--max-turns` is currently broken in the CLI 0.16.5** (listed in help,
   rejected by the parser) — bound runs with `ZCODE_JOB_TIMEOUT_MS` instead.
+- **Interrupted runs are reported, not hidden**: when the server no longer
+  knows a run's job (it restarted) or has not answered for 17 minutes, the
+  conversation marks the run as interrupted instead of showing it busy until
+  a reload. The saved transcript is the record of what happened; a retry is
+  offered, never started automatically.
 - Sessions created on a **server** live in that server's db and won't appear
   in your local desktop app (separate machines, separate stores).
 

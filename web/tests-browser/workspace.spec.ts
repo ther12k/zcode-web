@@ -1,7 +1,7 @@
 // ZWUI-024: browser integration tests against the reference-style UI.
 import { test, expect } from "@playwright/test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -948,6 +948,77 @@ test("ZWUI-040: Stop shows cancelled in the browser AND /api/jobs agrees", async
   assert.equal((await st.json()).status, "cancelled");
 });
 
+test("ZWUI-090: a run stopped before it produced anything is still marked as stopped", async ({ page }) => {
+  const input = page.getByLabel("Message Zcode");
+  // slowfirst: not one envelope arrives for ~5s, so Stop lands on a run that
+  // has no answer, no reasoning and no steps yet
+  await input.fill("slowfirst stop me before anything happens");
+  await input.press("Enter");
+  await expect(page.getByLabel("Stop run")).toBeVisible({ timeout: 8000 });
+  await page.getByLabel("Stop run").click();
+  await expect(page.locator(".message-duration")).toHaveText(/cancelled/, { timeout: 15_000 });
+  await expect(page.locator(".message-footer")).toContainText("Run stopped", { timeout: 5000 });
+  // the prompt stays on screen with its verdict right below it — not a bare
+  // message that looks like it was never run
+  await expect(page.locator(".user-message-block.echo")).toContainText("stop me before anything happens");
+  await expect(page.locator(".stream-wrap")).toHaveCount(0);
+  // nothing to show or hide for an empty run
+  await expect(page.locator(".message-details-toggle")).toHaveCount(0);
+});
+
+test("ZWUI-090: Escape while the message is still being submitted stops the run once it exists", async ({ page }) => {
+  const input = page.getByLabel("Message Zcode");
+  // hold the chat POST so the interrupt lands before there is any job to stop
+  let release!: () => void;
+  const gate = new Promise<void>((res) => { release = res; });
+  await page.route(/\/api\/chat$/, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await input.fill("slowfirst interrupt during submission");
+  await input.press("Enter");
+  // submitting: the composer offers queueing, not Stop — there is no job yet
+  await expect(page.getByLabel("Queue message")).toBeVisible({ timeout: 8000 });
+  await expect(page.getByLabel("Stop run")).toHaveCount(0);
+  const cancelSeen = page.waitForResponse(
+    (r) => /\/api\/jobs\/[0-9a-f-]+\/cancel$/.test(r.url()) && r.request().method() === "POST"
+  );
+  await page.keyboard.press("Escape");
+  release();
+  expect((await cancelSeen).status()).toBe(200);
+  await expect(page.locator(".message-duration")).toHaveText(/cancelled/, { timeout: 15_000 });
+  // the turn was stopped before it could answer
+  await expect(page.locator(".stream-wrap")).toHaveCount(0);
+  await expect(page.getByLabel("Send message")).toBeVisible({ timeout: 5000 });
+});
+
+test("ZWUI-090: a run the server no longer knows ends visibly instead of staying busy", async ({ page }) => {
+  const input = page.getByLabel("Message Zcode");
+  // the server "restarts" from this page's point of view before the run even
+  // starts: it no longer knows the job, and neither a status poll nor a
+  // stream ticket finds it
+  await page.route(/\/api\/(jobs\/[0-9a-f-]+$|sse-ticket$|events\/)/, (route) =>
+    route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "job not found" }) }));
+  const chatResp = page.waitForResponse(
+    (r) => r.url().endsWith("/api/chat") && r.request().method() === "POST" && r.status() === 202
+  );
+  await input.fill("wait a while until the server forgets this run");
+  await input.press("Enter");
+  const { jobId } = await (await chatResp).json();
+  try {
+    // the page says what it knows — and stops pretending the work is still running
+    await expect(page.locator(".danger-text").filter({ hasText: "lost track of this run" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".stream-status-banner")).toHaveCount(0);
+    await expect(page.getByLabel("Send message")).toBeVisible({ timeout: 5000 });
+    // a deliberate retry is offered, never an automatic one
+    await expect(page.getByRole("button", { name: "Retry this prompt" })).toBeVisible();
+    expect(await page.evaluate(() => document.title)).toBe("zcode");
+  } finally {
+    // the real job is still running on the test server: free its slot
+    await page.request.post(`/api/jobs/${jobId}/cancel`, { headers: { authorization: `Bearer ${TOKEN}` } });
+  }
+});
+
 test("ZWUI-042: a held job-status response for run A cannot finalize run B", async ({ page }) => {
   const input = page.getByLabel("Message Zcode");
   // A: completes fast — its status poll at +5s will report succeeded
@@ -1664,6 +1735,15 @@ test.describe("agent bridge engine (Path 2)", () => {
   const AGENT_PORT = Number(process.env.E2E_PORT_BASE ?? "3481") + 20;
   const AGENT_BASE = `http://127.0.0.1:${AGENT_PORT}`;
   let scenarioFile: string;
+  let framesLog: string;
+  /** protocol frames the fake agent-server has received so far */
+  const framesReceived = (): { method?: string; params?: { content?: string; sessionId?: string } }[] => {
+    try {
+      // a half-written last line is skipped, not a crash
+      return readFileSync(framesLog, "utf8").split("\n").filter(Boolean)
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    } catch { return []; }
+  };
 
   test.beforeAll(async () => {
     const { spawn } = await import("node:child_process");
@@ -1674,6 +1754,9 @@ test.describe("agent bridge engine (Path 2)", () => {
     const repoRoot = j(dirname(fileURLToPath(import.meta.url)), "..", "..");
     scenarioFile = j(tmpdir(), `zc-e2e-agent-${Date.now()}.scenario`);
     wf(scenarioFile, "plain");
+    // every protocol frame the fake agent-server receives, for assertions
+    // about what the bridge really put on the wire
+    framesLog = j(tmpdir(), `zc-e2e-agent-${Date.now()}.frames.log`);
     agentServer = spawn("npm", ["run", "serve:test"], {
       cwd: repoRoot,
       // own process group: teardown must kill npm's whole tree (sh + node +
@@ -1687,6 +1770,7 @@ test.describe("agent bridge engine (Path 2)", () => {
         ZCODE_BRIDGE_ENGINE: "agent",
         ZCODE_CLI_ENTRY: j(repoRoot, "tests", "fixtures", "fake-agent-server.mjs"),
         FAKE_SCENARIO_FILE: scenarioFile,
+        FAKE_LOG: framesLog,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -1727,14 +1811,28 @@ test.describe("agent bridge engine (Path 2)", () => {
     await expect(page.locator(".agent-message")).toContainText("echo:agent bridge hello", { timeout: 25_000 });
     await expect(page).toHaveURL(/\/s\/sess_/, { timeout: 10_000 });
     const sessionUrl = page.url();
+    // the first turn is FINISHED before the next one starts. While it is
+    // still active, Enter only queues the message as a follow-up and Stop
+    // cancels the first turn instead — which is how this test used to pass
+    // without ever stopping a held turn (ZWUI-090)
+    await expect(page.getByLabel("Send message")).toBeVisible({ timeout: 10_000 });
 
     // 2) a held turn is cancelled NATIVELY (session/stop, no process kill)
     wf(scenarioFile, "hold");
     await input.fill("hold this turn");
     await input.press("Enter");
-    await expect(page.getByLabel("Stop run")).toBeVisible({ timeout: 10_000 });
+    // sent as its own run (not queued behind the first turn)…
+    await expect(page.locator(".user-message-block.echo")).toContainText("hold this turn", { timeout: 5000 });
+    // …and really running on the agent-server before Stop is pressed: the
+    // bridge has put the turn's session/send on the wire
+    await expect.poll(
+      () => framesReceived().some((f) => f.method === "session/send" && f.params?.content === "hold this turn"),
+      { timeout: 10_000 },
+    ).toBe(true);
     await page.getByLabel("Stop run").click();
+    // NATIVE: the turn ends by session/stop — no process was killed for it
     await expect(page.locator(".message-duration")).toHaveText(/cancelled/, { timeout: 15_000 });
+    expect(framesReceived().some((f) => f.method === "session/stop")).toBe(true);
     // settle fully before typing: a draft submitted while the cancel is still
     // settling is QUEUED, and cancelled runs retain the queue by design
     await expect(page.locator(".message-footer")).toContainText("Run stopped", { timeout: 10_000 });
