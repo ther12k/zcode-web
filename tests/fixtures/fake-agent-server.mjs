@@ -13,6 +13,15 @@
 //   hold         turn runs until session/stop → turn.completed (cancelled)
 //   fail         turn.failed immediately
 //   crash        process exits(1) right after session/send
+// Startup-race scenarios (ZWUI-089) — the bridge must not depend on how fast
+// the CLI answers while a job is still starting:
+//   slow-start   session/create and session/resume answer after a delay
+//   slow-send    session/send answers — and only then starts a turn, which
+//                behaves like "hold" — after a delay; a session/stop landing
+//                before that finds no turn, the no-op an agent-server may
+//                return for a turn that does not exist yet
+//   levels-slow-retry  like levels-slower, but the read that finally supplies
+//                the missing reasoning level answers after a delay
 // Every received request frame is appended (JSON per line) to the file in
 // FAKE_LOG so tests can assert exactly what the bridge sent.
 import { appendFileSync } from "node:fs";
@@ -28,6 +37,10 @@ const readScenario = () => {
 };
 const LOG = process.env.FAKE_LOG;
 const log = (frame) => { if (LOG) { try { appendFileSync(LOG, JSON.stringify(frame) + "\n"); } catch {} } };
+// how late the startup-race scenarios answer
+const DELAY_MS = Number(process.env.FAKE_DELAY_MS) || 900;
+const delay = () => new Promise((r) => setTimeout(r, DELAY_MS));
+const isLevelScenario = (scenario) => scenario === "levels-late" || scenario === "levels-slower" || scenario === "levels-slow-retry";
 
 let buf = "";
 const emit = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
@@ -128,8 +141,7 @@ const runTurn = (sessionId, content, sendParams) => {
   // "Reasoning level is required for <model>". Availability is served by
   // session/read only after N reads (see the session/read handler), so the
   // bridge must re-read to learn the default level.
-  const isLevelScenario = scenario === "levels-late" || scenario === "levels-slower";
-  if (isLevelScenario && sendParams?.modelSelection && !sendParams.modelSelection?.options?.reasoningLevel) {
+  if (isLevelScenario(scenario) && sendParams?.modelSelection && !sendParams.modelSelection?.options?.reasoningLevel) {
     s.turnActive = false;
     sessionEvent(sessionId, "turn.failed", {
       error: {
@@ -214,7 +226,7 @@ const runTurn = (sessionId, content, sendParams) => {
   if (scenario === "crash") {
     process.exit(1);
   }
-  if (scenario === "plain" || isLevelScenario) {
+  if (scenario === "plain" || isLevelScenario(scenario)) {
     if (s.awaitPerms || s.awaitInput) return; // the answer path finishes this turn
     sessionEvent(sessionId, "model.streaming", { assistantMessageId: "m1", delta: `echo:${content}`, done: false, kind: "text_delta" });
     turnTimer = setTimeout(() => {
@@ -229,13 +241,15 @@ const runTurn = (sessionId, content, sendParams) => {
 
 const handlers = {
   "runtime/capabilities": () => ({ protocol: { name: "ZCode Protocol", version: 1 } }),
-  "session/create": (params) => {
+  "session/create": async (params) => {
+    if (readScenario() === "slow-start") await delay();
     const sessionId = `sess_fake_${++sessionCounter}`;
     sessions.set(sessionId, { turnActive: false, mode: params?.mode ?? "build" });
     sessionEvent(sessionId, "session.created", {});
     return { sessionId };
   },
-  "session/resume": (params) => {
+  "session/resume": async (params) => {
+    if (readScenario() === "slow-start") await delay();
     if (!sessions.has(params.sessionId)) {
       return { __error: { code: -32001, message: `unknown session ${params.sessionId}` } };
     }
@@ -248,23 +262,28 @@ const handlers = {
     return {};
   },
   "session/subscribe": (params) => ({ sessionId: params.sessionId, eventSeq: 0, events: [] }),
-  "session/read": (params) => {
+  "session/read": async (params) => {
     const s = sessions.get(params.sessionId);
     const readCount = s ? (s.readCount = (s.readCount || 0) + 1) : 0;
     const scenario = readScenario();
+    // levels-slow-retry: the read the self-heal resend is waiting on is slow
+    if (scenario === "levels-slow-retry" && readCount === 3) await delay();
     // level-race scenarios: availability appears only from the Nth read on
-    // (levels-late: 2nd, levels-slower: 3rd) — the create-time read races
-    // provider startup and returns empty, exactly like the real wire
-    const gate = scenario === "levels-slower" ? 3 : 2;
-    const available = (scenario === "levels-late" || scenario === "levels-slower") && readCount >= gate
+    // (levels-late: 2nd, levels-slower/levels-slow-retry: 3rd) — the
+    // create-time read races provider startup and returns empty, exactly
+    // like the real wire
+    const gate = scenario === "levels-late" ? 2 : 3;
+    const available = isLevelScenario(scenario) && readCount >= gate
       ? [{ ref: { providerId: "mockprov", modelId: "m1" }, reasoning: { defaultLevel: "high" } }]
       : [];
     return { sessionId: params.sessionId, projection: { model: { available } } };
   },
-  "session/send": (params) => {
+  "session/send": async (params) => {
     if (!sessions.has(params.sessionId)) {
       return { __error: { code: -32001, message: `unknown session ${params.sessionId}` } };
     }
+    // slow-send: the turn — and the acceptance — only start after the delay
+    if (readScenario() === "slow-send") await delay();
     runTurn(params.sessionId, params.content, params);
     return { accepted: true, sessionId: params.sessionId, stateRevision: 1 };
   },
@@ -443,12 +462,15 @@ process.stdin.on("data", (chunk) => {
       emit({ id: frame.id, error: { code: -32601, message: `method not found: ${frame.method}` } });
       continue;
     }
-    const result = handler(frame.params ?? {});
-    if (result && result.__error) {
-      emit({ id: frame.id, error: result.__error });
-    } else {
-      emit({ id: frame.id, result: result ?? {} });
-    }
+    // a handler may answer late (the startup-race scenarios); frames keep
+    // being processed meanwhile and each response goes out when it settles
+    Promise.resolve(handler(frame.params ?? {})).then((result) => {
+      if (result && result.__error) {
+        emit({ id: frame.id, error: result.__error });
+      } else {
+        emit({ id: frame.id, result: result ?? {} });
+      }
+    });
   }
 });
 process.stdin.on("end", () => process.exit(0));

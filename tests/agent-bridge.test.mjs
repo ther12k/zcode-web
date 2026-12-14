@@ -26,6 +26,9 @@ process.env.ZCODE_JOB_TIMEOUT_MS = String(30_000);
 process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-builtin.json");
 // the fake re-reads this file per turn, letting tests flip behavior mid-run
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
+// how late the fake answers in the startup-race scenarios (ZWUI-089)
+const FAKE_DELAY_MS = 600;
+process.env.FAKE_DELAY_MS = String(FAKE_DELAY_MS);
 
 const { JobManager, config } = await import("../server/zcode.js");
 const { translateLegacyProviders, resolveBuiltinProviderPath } = await import("../server/agent-host.mjs");
@@ -45,6 +48,17 @@ const waitFor = async (fn, timeoutMs = 10_000, what = "condition") => {
 function newManager() {
   return new JobManager();
 }
+
+// request frames the fake agent-server has received so far (FAKE_LOG); a
+// half-written last line is skipped, not a crash
+const framesOf = (file) => {
+  let raw = "";
+  try { raw = readFileSync(file, "utf8"); } catch { return []; }
+  return raw.split("\n").filter(Boolean).map((l) => {
+    try { return JSON.parse(l); } catch { return null; }
+  }).filter(Boolean);
+};
+const sent = (file, method) => framesOf(file).filter((f) => f.method === method).length;
 
 async function disposeManager(mgr) {
   await mgr.agentHosts?.shutdownAll(1500);
@@ -485,6 +499,137 @@ test("agent engine: level-race rejection self-heals by re-reading availability a
     assert.equal(sends.length, 2, "rejected send + healed resend");
     assert.ok(!sends[0].params.modelSelection?.options?.reasoningLevel, "first send carried no level");
     assert.equal(sends[1].params.modelSelection?.options?.reasoningLevel, "high", "resend carries the re-read default");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
+// ---- ZWUI-089: a stop that lands while the job is still STARTING --------
+// session/stop can only abort a turn that exists. Startup (session create or
+// resume, the availability re-read, the send itself) used to run on
+// regardless and start the turn anyway — tools and all — behind a job
+// already reported cancelled. Each case cancels inside one startup window
+// and asserts the prompt never runs.
+test("ZWUI-089: cancel while session/create is still pending never sends the prompt", async () => {
+  writeFileSync(scenarioFile, "slow-start");
+  const logFile = join(home, "zwui-089-create.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job } = mgr.start({ text: "never run me", sessionId: null, cwd: ROOT, mode: "build", model: null });
+    await waitFor(() => sent(logFile, "session/create"), 10_000, "session/create on the wire");
+    assert.equal(job.sessionId, null, "no session yet — the create is still pending");
+
+    assert.equal(mgr.cancel(job.id), true);
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 10_000, "done after cancel");
+    assert.equal(done.status, "cancelled");
+    assert.equal(sent(logFile, "session/send"), 0, "the prompt was never sent");
+    assert.ok(!done.lateSettlement, "settled by the interrupted startup itself, not by the bounded fallback");
+    assert.equal(done.error, null, "a stop is not a failure");
+    assert.equal(done.sessionId, null, "a session nothing was sent to is not reported");
+    assert.deepEqual(
+      job.lines.filter((l) => l.kind === "line"),
+      [],
+      "no turn event was ever recorded",
+    );
+    assert.equal(sent(logFile, "session/close"), 1, "the session created for the aborted turn is closed again");
+
+    // the host is untouched: the next message runs normally
+    writeFileSync(scenarioFile, "plain");
+    const { job: next } = mgr.start({ text: "after the cancelled start", sessionId: null, cwd: ROOT, mode: "build", model: null });
+    const done2 = await waitFor(() => next.lines.find((l) => l.kind === "done"), 15_000, "next done");
+    assert.equal(done2.status, "succeeded");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
+test("ZWUI-089: cancel while a session is still resuming leaves it untouched and usable", async () => {
+  writeFileSync(scenarioFile, "plain");
+  const logFile = join(home, "zwui-089-resume.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job: first } = mgr.start({ text: "first", sessionId: null, cwd: ROOT, mode: "build", model: null });
+    await waitFor(() => first.lines.find((l) => l.kind === "done"), 15_000, "first done");
+    const sessionId = first.sessionId;
+
+    writeFileSync(scenarioFile, "slow-start");
+    const sendsBefore = sent(logFile, "session/send");
+    const { job } = mgr.start({ text: "never run me", sessionId, cwd: ROOT, mode: "build", model: null });
+    await waitFor(() => sent(logFile, "session/resume"), 10_000, "session/resume on the wire");
+
+    assert.equal(mgr.cancel(job.id), true);
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 10_000, "done after cancel");
+    assert.equal(done.status, "cancelled");
+    assert.equal(sent(logFile, "session/send"), sendsBefore, "the prompt was never sent");
+    assert.ok(!done.lateSettlement, "settled by the interrupted startup itself, not by the bounded fallback");
+    assert.equal(done.sessionId, sessionId, "the existing session stays the job's");
+    assert.equal(sent(logFile, "session/close"), 0, "an existing session is never closed by an aborted turn");
+
+    writeFileSync(scenarioFile, "plain");
+    const { job: next } = mgr.start({ text: "after the cancelled resume", sessionId, cwd: ROOT, mode: "build", model: null });
+    const done2 = await waitFor(() => next.lines.find((l) => l.kind === "done"), 15_000, "next done");
+    assert.equal(done2.status, "succeeded");
+    assert.equal(next.sessionId, sessionId, "still the same session");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
+test("ZWUI-089: cancel while session/send is in flight still stops the turn it starts", async () => {
+  writeFileSync(scenarioFile, "slow-send");
+  const logFile = join(home, "zwui-089-send.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job } = mgr.start({ text: "stop me mid-send", sessionId: null, cwd: ROOT, mode: "build", model: null });
+    await waitFor(() => sent(logFile, "session/send"), 10_000, "session/send on the wire");
+
+    assert.equal(mgr.cancel(job.id), true);
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 10_000, "done after cancel");
+    assert.equal(done.status, "cancelled");
+    assert.equal(
+      job.lines.find((l) => l.line?.type === "turn.completed")?.line.payload.resultType,
+      "cancelled",
+      "the turn the late send started was stopped",
+    );
+    assert.ok(!done.lateSettlement, "the turn's own terminal event settled the job — not the bounded fallback");
+    assert.equal(sent(logFile, "session/stop"), 2, "the stop issued before the turn existed is repeated once the send is accepted");
+
+    // nothing keeps running behind the cancelled job: a live turn refuses
+    // compaction on the CLI side
+    const r = await mgr.compactSession({ sessionId: job.sessionId, cwd: ROOT });
+    assert.equal(r.result.compact.state, "accepted", "the session is idle");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
+test("ZWUI-089: cancel during the reasoning-level resend window never resends", async () => {
+  writeFileSync(scenarioFile, "levels-slow-retry");
+  const logFile = join(home, "zwui-089-retry.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job } = mgr.start({ text: "hello", sessionId: null, cwd: ROOT, mode: "build", model: "mockprov/m1" });
+    await waitFor(() => job.lines.some((l) => l.line?.type === "turn.failed"), 15_000, "the registry rejection");
+    assert.equal(sent(logFile, "session/send"), 1, "the rejected send");
+
+    // the self-heal is now waiting on the read that supplies the level
+    assert.equal(mgr.cancel(job.id), true);
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 10_000, "done after cancel");
+    assert.equal(done.status, "cancelled");
+    assert.equal(done.error, null, "a stop is not a failure");
+    // the level arrives after the delay — it must not trigger a resend
+    await sleep(FAKE_DELAY_MS + 400);
+    assert.equal(sent(logFile, "session/send"), 1, "no resend after the stop");
+    // the rejected send never began a turn, and nothing started after the stop
+    assert.equal(job.lines.filter((l) => l.line?.type === "turn.started").length, 0, "no turn ever started");
   } finally {
     delete process.env.FAKE_LOG;
     await disposeManager(mgr);

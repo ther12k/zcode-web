@@ -20,8 +20,12 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Backend + security regression tests (fake CLI)
-        run: node --test tests/server.test.mjs
+      # every backend suite, one file at a time. Only the HTTP suite ran here
+      # before: tests/agent-bridge.test.mjs — the agent engine the bridge runs
+      # on — and tests/settings.test.mjs were never executed by CI (ZWUI-089's
+      # regression tests live in the former)
+      - name: Backend + security regression tests (fake CLI / fake agent-server)
+        run: node --test --test-concurrency=1 tests/*.test.mjs
 
   web:
     runs-on: ubuntu-latest

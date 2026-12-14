@@ -538,7 +538,10 @@ export class JobManager {
               }
               level = host?.levelFor(job.sessionId, modelRef);
             }
-            if (!level || TERMINAL.has(job.status)) {
+            // a stop that landed during the re-read ends the job here — the
+            // level arriving late must not start the turn the user stopped
+            if (aborted()) return finishAborted();
+            if (!level) {
               job.hasTurnFailed = true;
               job.error = String(ev.payload?.error?.message || "turn failed");
               finishAgent(job.error);
@@ -546,7 +549,7 @@ export class JobManager {
             }
             try {
               const slash = modelRef.indexOf("/");
-              await host.send(job.sessionId, job.text, {
+              await sendTurn({
                 providerId: modelRef.slice(0, slash),
                 modelId: modelRef.slice(slash + 1),
                 options: { reasoningLevel: level },
@@ -593,12 +596,53 @@ export class JobManager {
     }, config.jobTimeoutMs);
     timeoutTimer.unref();
 
+    // ZWUI-089: a stop (or timeout) that lands while the job is still
+    // STARTING must win over the send. session/stop can only abort a turn
+    // that exists; startup used to run on regardless and send the prompt
+    // anyway — tools and all — behind a job already reported cancelled.
+    const aborted = () => job.status === "stopping" || job.timedOut || TERMINAL.has(job.status);
+    // settles an interrupted startup: cancelled when a stop was requested,
+    // timed out otherwise — never as a failure of its own
+    const finishAborted = () => {
+      if (TERMINAL.has(job.status)) return;
+      job.hasTurnFailed = false;
+      job.error = null;
+      if (job.status === "stopping") job.resultType = "cancelled";
+      finishAgent(null);
+    };
+    let sessionId = job.resumeSessionId;
+    let resumed = false;
+    let announced = false;
+    // The one place a turn starts. A stop that landed before this point is
+    // honored by not sending at all. One that lands WHILE the send is in
+    // flight may have reached an agent-server that had no turn to abort yet,
+    // so it is issued again once the send has been accepted.
+    const sendTurn = async (selection) => {
+      if (aborted()) return finishAborted();
+      if (!announced) {
+        announced = true;
+        if (!resumed && !job.resumeSessionId) {
+          record({ kind: "line", line: { type: "session.created", sessionId, payload: {} } });
+        }
+      }
+      await host.send(sessionId, text, selection);
+      if (aborted() && !TERMINAL.has(job.status)) host.stop(sessionId).catch(() => {});
+    };
+
     try {
       host = await this.agentHosts.acquire(job.cwd, (tail) => { job.stderrTail = tail.slice(-4000); });
       host.listeners.add(listener);
       job.agent = { host, sessionId: job.resumeSessionId };
+      if (aborted()) return finishAborted();
 
-      const { sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode });
+      ({ sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode }));
+      if (aborted()) {
+        // nothing was ever sent: a session created for the turn is closed
+        // again and never reported — the browser stays on its new chat. A
+        // resumed session is left exactly as it was.
+        if (!resumed) host.close(sessionId).catch(() => {});
+        return finishAborted();
+      }
       job.sessionId = sessionId;
       job.agent.sessionId = sessionId;
       this.bySession.set(sessionId, job);
@@ -608,9 +652,6 @@ export class JobManager {
       if (mode && stored && stored.mode !== mode) {
         await host.setMode(sessionId, mode).catch(() => {});
         stored.mode = mode;
-      }
-      if (!resumed && !job.resumeSessionId) {
-        record({ kind: "line", line: { type: "session.created", sessionId, payload: {} } });
       }
 
       if (modelRef) {
@@ -625,13 +666,11 @@ export class JobManager {
         if (!level) {
           level = await host.refreshLevels(sessionId, modelRef).catch(() => null);
         }
-        await host.send(sessionId, text, level
-          ? { ...base, options: { reasoningLevel: level } }
-          : base);
+        await sendTurn(level ? { ...base, options: { reasoningLevel: level } } : base);
         // if a level-requiring model still has no known level, the turn
         // fails and the listener self-heals it (see turn.failed above)
       } else {
-        await host.send(sessionId, text, null);
+        await sendTurn(null);
       }
       // turn events now stream through `listener` until the terminal event
     } catch (e) {
@@ -848,7 +887,9 @@ export class JobManager {
       // the turn's tools itself; the host and session stay alive. A bounded
       // fallback settles the job if the terminal event never arrives — a
       // late terminal event is then recorded but the verdict stands.
-      job.agent.host.stop(job.agent.sessionId).catch(() => {});
+      // A job still creating its session has no turn to stop: its startup
+      // honors the stop instead of sending (ZWUI-089).
+      if (job.agent.sessionId) job.agent.host.stop(job.agent.sessionId).catch(() => {});
       setTimeout(() => this.settleAgentCancelled(job), 8000).unref();
       return true;
     }
