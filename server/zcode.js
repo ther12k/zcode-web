@@ -867,6 +867,34 @@ export class JobManager {
     return true;
   }
 
+  // ZWUI-091: stop everything this manager owns, for process shutdown. Live
+  // jobs are cancelled first so their streams still get the terminal event;
+  // agent hosts are disposed. A child that ignores the term signal is killed
+  // after `graceMs` instead of holding the exit — including whatever still
+  // runs in its process group once the leader is gone, which is the part of
+  // cancel()'s own 5s escalation that can no longer happen after exit.
+  // Resolves when no job is live or `budgetMs` has passed, whichever is first.
+  async shutdown({ graceMs = 1000, budgetMs = 3000 } = {}) {
+    const live = [...this.jobs.values()].filter((job) => !TERMINAL.has(job.status));
+    for (const job of live) this.cancel(job.id);
+    const hostsDown = this.agentHosts ? this.agentHosts.shutdownAll(budgetMs) : Promise.resolve();
+    const killGroups = () => {
+      for (const job of live) {
+        const pgid = job.proc?.pid;
+        if (!pgid || process.platform === "win32") continue;
+        try { process.kill(-pgid, "SIGKILL"); } catch { /* group already empty */ }
+      }
+    };
+    const escalate = setTimeout(killGroups, graceMs);
+    const deadline = Date.now() + budgetMs;
+    while (this.activeCount > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    clearTimeout(escalate);
+    killGroups();
+    await hostsDown;
+  }
+
   // ZWUI-008: events after a cursor for Last-Event-ID replay (bounded window)
   replay(jobId, afterId) {
     const job = this.jobs.get(jobId);
