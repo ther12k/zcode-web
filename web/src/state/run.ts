@@ -51,6 +51,10 @@ export type RunState = {
   submittedAt: number;
   /** the POST itself failed — delivery is ambiguous; retry must reuse the request id */
   submitFailed: boolean;
+  /** ZWUI-090: the run ended without an outcome from the server (it stopped
+      knowing the job, or stopped answering). The persisted conversation is
+      the record of what was saved. */
+  jobLost: boolean;
   error: string | null;
   activity: string;
   reasoning: string;
@@ -62,6 +66,7 @@ export function initialRun(): RunState {
     jobId: null, phase: "idle", requestId: null, sessionId: null,
     events: [], lastEventId: 0, streamAttached: false, transportLost: false,
     submittedText: "", submittedAt: 0, submitFailed: false,
+    jobLost: false,
     error: null, activity: "", reasoning: "", answer: "",
   };
 }
@@ -81,6 +86,8 @@ type Action =
   | { type: "stream-lost"; error: string }     // transport reconnect exhausted — run continues, awaits job reconciliation
   | { type: "events"; events: StoredEvent[] }  // batch (replay or live)
   | { type: "job-status"; jobId: string; status: RunPhase } // from /api/jobs — identity-checked
+  /** ZWUI-090: the job can no longer be reconciled — the manager says why (identity-checked) */
+  | { type: "job-lost"; jobId: string; error: string }
   | { type: "reset" };
 
 function applyEvent(run: RunState, ev: StoredEvent): RunState {
@@ -186,6 +193,22 @@ export function runReducer(run: RunState, action: Action): RunState {
       if (TERMINAL.includes(action.status)) return { ...run, phase: action.status };
       if (run.phase === "queued" && action.status === "running") return { ...run, phase: "running" };
       return run;
+    }
+    case "job-lost": {
+      // identity, like job-status: the verdict is about THIS job only
+      if (!run.jobId || action.jobId !== run.jobId) return run;
+      if (isTerminal(run.phase)) return run;
+      // not a failure of the work itself: nothing is known about the outcome,
+      // so `jobLost` lets the view say so instead of plain "failed"
+      return {
+        ...run,
+        phase: "failed",
+        jobLost: true,
+        streamAttached: false,
+        transportLost: false,
+        error: action.error,
+        activity: "lost track of this run",
+      };
     }
     case "reset":
       return initialRun();

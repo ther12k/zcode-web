@@ -1,8 +1,8 @@
 // ZWUI-050: the run manager owns transports and schedules reducer actions.
 // These tests pin the ownership rules the browser tests exercise end-to-end.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { submitRun, retryDelivery, retryFailedRun, cancelRun, getRun, subscribeRun, isRunBusy, lastSubmission, adoptRunningJob, __setPollIntervalForTests } from "../runManager";
-import type { ApiClient, ChatAccepted, JobStatus } from "../../api/client";
+import { submitRun, retryDelivery, retryFailedRun, cancelRun, getRun, subscribeRun, isRunBusy, lastSubmission, adoptRunningJob, activeRunCount, __setPollIntervalForTests } from "../runManager";
+import { ApiError, type ApiClient, type ChatAccepted, type JobStatus } from "../../api/client";
 
 function fakeClient(overrides: Partial<ApiClient> = {}) {
   return {
@@ -172,5 +172,182 @@ describe("run manager", () => {
     adoptRunningJob("sess_re", "jNew", "sess_re", client as unknown as ApiClient);
     expect(getRun("sess_re")).toBe(before);
     expect(client.chat).toHaveBeenCalledTimes(1);
+  });
+
+  // ---- ZWUI-090: a run must always reach an end --------------------------
+  it("ZWUI-090: a retention timer armed for a finished run never destroys the next run on that conversation", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = fakeClient();
+      client.chat.mockResolvedValue({ jobId: "jFirst", sessionId: "sess_gc" });
+      client.job.mockResolvedValue({ status: "succeeded" });
+      await submitRun("sess_gc", submission({ sessionId: "sess_gc" }), client as unknown as ApiClient);
+      await vi.waitFor(() => expect(getRun("sess_gc").phase).toBe("succeeded"));
+      // the app-wide count is shared by every test in this file: compare deltas
+      const runningBefore = activeRunCount();
+      // nobody is watching: the retention clock is the only thing left on the entry
+      vi.advanceTimersByTime(29 * 60_000);
+
+      // the server starts a NEW job for the same conversation and this tab adopts it
+      client.job.mockResolvedValue({ status: "running" });
+      adoptRunningJob("sess_gc", "jSecond", "sess_gc", client as unknown as ApiClient);
+      await vi.waitFor(() => expect(getRun("sess_gc").jobId).toBe("jSecond"));
+      // the previous run's retention window closes — mid-run for the new one
+      vi.advanceTimersByTime(2 * 60_000);
+      expect(getRun("sess_gc").jobId, "the live run survives the previous run's retention timer").toBe("jSecond");
+      expect(isRunBusy("sess_gc")).toBe(true);
+      expect(activeRunCount(), "the statusbar counts the live run").toBe(runningBefore + 1);
+      // its transport is alive too: the terminal event still lands
+      FakeEventSource.last!.onmessage!({ data: JSON.stringify({ kind: "done", id: 1, status: "succeeded" }) });
+      await vi.waitFor(() => expect(getRun("sess_gc").phase).toBe("succeeded"));
+
+      // retention itself still works: once nobody needs the finished run, it goes
+      vi.advanceTimersByTime(31 * 60_000);
+      expect(getRun("sess_gc").jobId, "a finished, unwatched run is eventually evicted").toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ZWUI-090: Stop pressed while the message is still being submitted is honored once the job exists", async () => {
+    const client = fakeClient();
+    let release!: (v: ChatAccepted) => void;
+    client.chat.mockImplementation(() => new Promise((res) => { release = res; }));
+    const pending = submitRun("sess_stop", submission({ sessionId: "sess_stop" }), client as unknown as ApiClient);
+    await vi.waitFor(() => expect(client.chat).toHaveBeenCalled());
+    expect(getRun("sess_stop").phase).toBe("submitting");
+    cancelRun("sess_stop");
+    expect(client.cancel, "nothing to cancel before the job id is known").not.toHaveBeenCalled();
+    release({ jobId: "jLate", sessionId: "sess_stop" });
+    await pending;
+    expect(client.cancel).toHaveBeenCalledWith("jLate");
+    // nothing stays armed: the next run in this conversation is not cancelled
+    client.job.mockResolvedValue({ status: "cancelled" });
+    await vi.waitFor(() => expect(getRun("sess_stop").phase).toBe("cancelled"));
+    client.chat.mockResolvedValue({ jobId: "jNext", sessionId: "sess_stop" });
+    client.job.mockResolvedValue({ status: "running" });
+    await submitRun("sess_stop", submission({ requestId: "req-2", sessionId: "sess_stop" }), client as unknown as ApiClient);
+    await vi.waitFor(() => expect(getRun("sess_stop").jobId).toBe("jNext"));
+    expect(client.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("ZWUI-090: a job the server no longer knows ends the run instead of polling forever", async () => {
+    const client = fakeClient();
+    client.chat.mockResolvedValue({ jobId: "jGone", sessionId: "sess_gone" });
+    client.job.mockRejectedValue(new ApiError(404, "job not found"));
+    const runningBefore = activeRunCount();
+    await submitRun("sess_gone", submission({ sessionId: "sess_gone" }), client as unknown as ApiClient);
+    await vi.waitFor(() => expect(getRun("sess_gone").jobLost).toBe(true), { timeout: 3000 });
+    expect(getRun("sess_gone").phase).toBe("failed");
+    expect(getRun("sess_gone").error).toMatch(/lost track of this run/);
+    expect(getRun("sess_gone").transportLost).toBe(false);
+    expect(isRunBusy("sess_gone")).toBe(false);
+    expect(activeRunCount(), "the lost run stops counting as live").toBe(runningBefore);
+    // reconciliation ends with the verdict
+    const calls = client.job.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(client.job.mock.calls.length, "no poll after the verdict").toBe(calls);
+  });
+
+  it("ZWUI-090: transient errors and an open stream never end a run — only the server's own not-found does", async () => {
+    const client = fakeClient();
+    client.chat.mockResolvedValue({ jobId: "jKeep", sessionId: "sess_keep" });
+    client.job.mockRejectedValue(new ApiError(503, "unavailable"));
+    await submitRun("sess_keep", submission({ sessionId: "sess_keep" }), client as unknown as ApiClient);
+    await vi.waitFor(() => expect(client.job.mock.calls.length).toBeGreaterThanOrEqual(4));
+    expect(isRunBusy("sess_keep")).toBe(true);
+    expect(getRun("sess_keep").jobLost).toBe(false);
+
+    // the stream is open: a contradictory not-found is not believed while events can still arrive
+    (FakeEventSource.last as unknown as { onopen: () => void }).onopen();
+    expect(getRun("sess_keep").streamAttached).toBe(true);
+    client.job.mockRejectedValue(new ApiError(404, "job not found"));
+    await vi.waitFor(() => expect(client.job.mock.calls.length).toBeGreaterThanOrEqual(10));
+    expect(getRun("sess_keep").jobLost).toBe(false);
+
+    // the stream drops — now the not-found answers are the only thing left to go by
+    (FakeEventSource.last as unknown as { onerror: () => void }).onerror();
+    await vi.waitFor(() => expect(getRun("sess_keep").jobLost).toBe(true), { timeout: 3000 });
+  });
+
+  it("ZWUI-090: a server that stops answering is given up on — in failed polls, not elapsed time", async () => {
+    vi.useFakeTimers();
+    try {
+      // a minute between polls: seventeen fake minutes then cost 17 iterations, not thousands
+      __setPollIntervalForTests(60_000);
+      const client = fakeClient();
+      client.chat.mockResolvedValue({ jobId: "jCap", sessionId: "sess_cap" });
+      const failing = () => client.job.mockRejectedValue(new ApiError(503, "unavailable"));
+      const answering = () => client.job.mockResolvedValue({ status: "running" });
+      await submitRun("sess_cap", submission({ sessionId: "sess_cap" }), client as unknown as ApiClient);
+      await vi.waitFor(() => expect(isRunBusy("sess_cap")).toBe(true));
+
+      // the async advance lets each poll settle and reschedule, so the
+      // reconciliation loop runs on like it would in a real tab
+      failing();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(isRunBusy("sess_cap")).toBe(true);
+      // the server answers once — the streak of failures starts over
+      answering();
+      await vi.advanceTimersByTimeAsync(60_000);
+      failing();
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      expect(getRun("sess_cap").jobLost, "a lone answer bought the run its full patience again").toBe(false);
+      // the streak began at minute 12: minute 29 is the first poll 17 minutes past it
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(getRun("sess_cap").jobLost, "seventeen failed minutes end the wait").toBe(true);
+      expect(getRun("sess_cap").error).toMatch(/has not answered for 17 minutes/);
+      expect(isRunBusy("sess_cap")).toBe(false);
+      const calls = client.job.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(client.job.mock.calls.length, "nothing is polled after the verdict").toBe(calls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ZWUI-090: a rejected token never ends a run — the view's auth flow owns that", async () => {
+    vi.useFakeTimers();
+    try {
+      __setPollIntervalForTests(60_000);
+      const client = fakeClient();
+      client.chat.mockResolvedValue({ jobId: "jAuth", sessionId: "sess_auth" });
+      client.job.mockRejectedValue(new ApiError(401, "unauthorized"));
+      await submitRun("sess_auth", submission({ sessionId: "sess_auth" }), client as unknown as ApiClient);
+      await vi.waitFor(() => expect(isRunBusy("sess_auth")).toBe(true));
+      await vi.advanceTimersByTimeAsync(40 * 60_000);
+      expect(getRun("sess_auth").jobLost).toBe(false);
+      expect(isRunBusy("sess_auth")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ZWUI-090: a healthy long run is followed past 17 minutes — and so is a tab that slept through most of it", async () => {
+    vi.useFakeTimers();
+    try {
+      __setPollIntervalForTests(60_000);
+      const client = fakeClient();
+      client.chat.mockResolvedValue({ jobId: "jLong", sessionId: "sess_long" });
+      client.job.mockResolvedValue({ status: "running" });
+      await submitRun("sess_long", submission({ sessionId: "sess_long" }), client as unknown as ApiClient);
+      await vi.waitFor(() => expect(isRunBusy("sess_long")).toBe(true));
+      // (a) a deployment with a longer job timeout: every poll answers "running"
+      await vi.advanceTimersByTimeAsync(45 * 60_000);
+      expect(isRunBusy("sess_long")).toBe(true);
+      expect(getRun("sess_long").jobLost).toBe(false);
+      // (b) time passing without a failed poll is not held against the run: a
+      // tab asleep for an hour wakes to its next poll, and that one answer
+      // ends the run the way the server says (a watcher keeps the finished
+      // run addressable past its retention window)
+      const unsubscribe = subscribeRun("sess_long", () => {});
+      client.job.mockResolvedValue({ status: "succeeded" });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(getRun("sess_long").phase, "waking to one answer settles the run").toBe("succeeded");
+      expect(getRun("sess_long").jobLost).toBe(false);
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

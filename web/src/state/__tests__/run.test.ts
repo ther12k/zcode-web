@@ -101,6 +101,25 @@ describe("run reducer", () => {
     expect(r.streamAttached).toBe(true);
   });
 
+  it("ZWUI-090: job-lost ends a run the server stopped knowing — flagged, never as a plain failure", () => {
+    let r = withJob();
+    r = runReducer(r, { type: "events", events: [line(1, "model.streaming", { kind: "text_delta", delta: "partial answer" })] });
+    r = runReducer(r, { type: "stream-lost", error: "stream lost" });
+    r = runReducer(r, { type: "job-lost", jobId: "j1", error: "The server lost track of this run." });
+    expect(r.phase).toBe("failed");
+    expect(r.jobLost).toBe(true);
+    expect(r.submitFailed).toBe(false); // delivery was fine — a retry is a deliberate new run
+    expect(r.error).toBe("The server lost track of this run.");
+    expect(r.answer).toBe("partial answer");
+    expect(r.transportLost).toBe(false); // nothing is left to reconnect to
+    // identity-checked like job-status: another job's verdict never applies …
+    const live = withJob();
+    expect(runReducer(live, { type: "job-lost", jobId: "j-other", error: "x" })).toBe(live);
+    // … and a finished run is never rewritten
+    const done = runReducer(live, { type: "job-status", jobId: "j1", status: "succeeded" });
+    expect(runReducer(done, { type: "job-lost", jobId: "j1", error: "x" })).toBe(done);
+  });
+
   it("stream-detached (single reconnect) does not set transportLost", () => {
     let r = withJob();
     r = runReducer(r, { type: "stream-attached" });
