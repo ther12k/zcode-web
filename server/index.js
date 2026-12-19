@@ -423,7 +423,7 @@ function listModels({ withKeys = false } = {}) {
           out.push({
             ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
             model: modelId, displayName: modelId, isDefault: ref === main,
-            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["max", "high", "enabled"].includes(l)) || levels[levels.length - 1] } : {}),
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
             ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
           });
         }
@@ -452,7 +452,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["max", "high", "enabled"].includes(l)) || levels[levels.length - 1] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),
