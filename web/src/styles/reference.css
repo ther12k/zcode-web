@@ -1026,7 +1026,7 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .model-popover{width:min(560px,calc(100vw - 24px))!important;max-height:min(80vh,720px)!important}
 .model-default-badge{flex:0 0 auto!important}
 .model-row-meta{flex:0 0 auto}
-.popover .model-provider-group>button>span:not(.mini-badge):not(.model-default-badge):not(.model-row-meta){flex:1;min-width:0}
+.popover .model-provider-group>button>span:not(.mini-badge):not(.model-default-badge):not(.model-row-meta):not(.model-icon){flex:1;min-width:0}
 
 /* text scale: chat type smaller (Rizky), sidebar untouched.
    zoom m was 1.15 on top of 15px REF2 type — that was the bloat */
@@ -1266,4 +1266,12 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .queued-prompt-chip .bubble-time{color:#8a938a}
 
 /* model-family icon badge */
-.model-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:7px;flex:none}
+.model-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;line-height:0}
+
+/* small per-step timestamp, only visible inside expanded details */
+.activity-trigger .bubble-time{font-size:10px;margin-left:auto}
+.activity-trigger .bubble-time + .success-text{margin-left:2px}
+
+/* model picker rows: icon span must not flex-stretch (huge gap), compact padding */
+.popover .model-provider-group>button{gap:8px;padding:6px 8px;min-height:40px}
+.popover .model-provider-group>button>span.model-icon{flex:none;width:14px}

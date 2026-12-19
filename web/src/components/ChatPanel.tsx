@@ -4,7 +4,7 @@
 // ZWUI-016 reducer; transport from the ZWUI-017 controller.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, Globe, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit, Braces, Aperture, Asterisk, Bot, Fish, Gem, Hexagon, Moon, Shell, Swords, Wind, X as XIcon} from "lucide-react";
+import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, Globe, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit, Braces, Bot, Swords} from "lucide-react";
 import { ZLogo, IconButton, Markdown, CheckMark, useDialogA11y, overlayOpen, relativeTime, formatBytes } from "../ui";
 import { randomUUID } from "../lib/uuid";
 import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
@@ -17,6 +17,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
+import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -1465,7 +1466,6 @@ export function ChatPanel({
               <div className="agent-byline">
                 {/* no sender name — the brand is the app itself; the byline
                     carries only recency, tokens and the details toggle */}
-                {t.createdAt ? <Time createdAt={t.createdAt} exact={exactTimes} /> : null}
                 {t.tokens ? (
                   <button className="tk-pill" onClick={() => setTokenDialog(true)} title="Token telemetry for this session">
                     <Zap size={9} />{(t.tokens / 1000).toFixed(1)}k tk
@@ -1495,7 +1495,7 @@ export function ChatPanel({
                   {(t.tools || []).length > 0 && (
                     <div className="activity-stack">
                       {(t.tools || []).map((tool, j) => (
-                        <ToolActivity key={j} name={tool.name} status={tool.status} detail={tool.detail} />
+                        <ToolActivity key={j} name={tool.name} status={tool.status} detail={tool.detail} createdAt={tool.createdAt} />
                       ))}
                     </div>
                   )}
@@ -1505,7 +1505,7 @@ export function ChatPanel({
                 <FileCards files={t.files || []} onPreview={(f) => void previewArtifact(f)} />
               )}
               <Markdown text={t.text} issueResolver={resolveBare} />
-              {t.durationMs || t.tokens || t.error ? (
+              {t.durationMs || t.tokens || t.error || (t.text.trim() && t.createdAt) ? (
                 <div className="message-footer">
                   {/* ZWUI-063: a failed turn is a failure indicator, never a
                       success checkmark with "failed" appended */}
@@ -1520,6 +1520,7 @@ export function ChatPanel({
                       {/* the app's completion summary — duration lives in the
                           byline time and the collapsed "Thinking · Xs" row */}
                       Completed
+                      {t.createdAt ? <> · <Time createdAt={t.createdAt} exact={exactTimes} /></> : null}
                       {t.tokens ? (
                         <button className="turn-tokens" onClick={() => setTokenDialog(true)} title="Token telemetry">
                           · {(t.tokens / 1000).toFixed(1)}k tokens
@@ -1953,7 +1954,7 @@ export function ChatPanel({
                   title={selectedModel ? `${modelLabel(selectedModel)} · ${selectedModel.ref}` : "Choose model"}
                   onClick={openModelMenu}
                 >
-                  {selectedModel ? <ModelIcon model={selectedModel} size={12} /> : <Sparkles size={12} />}<span>{selectedModel ? modelLabel(selectedModel) : modelsLoading ? "Loading…" : "Choose model"}</span><ChevronDown size={11} />
+                  {selectedModel ? <ModelIcon model={selectedModel} size={11} /> : <Sparkles size={12} />}<span>{selectedModel ? modelLabel(selectedModel) : modelsLoading ? "Loading…" : "Choose model"}</span><ChevronDown size={11} />
                 </button>
                 {menu === "model" && (
                   <div className="popover model-popover" role="dialog" aria-label="Select model">
@@ -2000,7 +2001,7 @@ export function ChatPanel({
                             const index = pickerModels.findIndex((candidate) => candidate.ref === item.ref);
                             return (
                                 <button id={modelOptionId(item.ref)} key={`recent-${item.ref}`} role="menuitemradio" aria-checked={model === item.ref} className={index === modelActiveIndex ? "is-active" : ""} onMouseEnter={() => setModelActiveIndex(index)} onClick={() => selectModel(item)}>
-                                <ModelIcon model={item} size={15} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}<span className="model-row-meta">Recent</span>{model === item.ref && <Check size={13} className="success-text" />}
+                                <ModelIcon model={item} size={14} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}<span className="model-row-meta">Recent</span>{model === item.ref && <Check size={13} className="success-text" />}
                               </button>
                             );
                           })}
@@ -2013,7 +2014,7 @@ export function ChatPanel({
                             const index = pickerModels.findIndex((candidate) => candidate.ref === item.ref);
                             return (
                               <button id={modelOptionId(item.ref)} key={item.ref} role="menuitemradio" aria-checked={model === item.ref} className={index === modelActiveIndex ? "is-active" : ""} onMouseEnter={() => setModelActiveIndex(index)} onClick={() => selectModel(item)}>
-                                <ModelIcon model={item} size={15} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}{model === item.ref && <Check size={13} className="success-text" />}
+                                <ModelIcon model={item} size={14} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}{model === item.ref && <Check size={13} className="success-text" />}
                               </button>
                             );
                           })}
@@ -2123,25 +2124,21 @@ export function ChatPanel({
 
 // byline time — exact HH:MM by default (with a short date for older
 // messages), relative ("5m") when the Exact times toggle is off
-/** Icon related to the model family, in a tinted badge. */
-function ModelIcon({ model, size = 15 }: { model: { model: string; displayName?: string; provider: string; providerName: string; ref: string }; size?: number }) {
+/** Correct company/model brand mark, small (14px picker, 11px button). */
+function ModelIcon({ model, size = 14 }: { model: { model: string; displayName?: string; provider: string; providerName: string; ref: string }; size?: number }) {
   const family = modelFamily(model as never);
-  const Icon = family.id === "gpt" ? Hexagon
-    : family.id === "gemini" ? Gem
-    : family.id === "claude" ? Asterisk
-    : family.id === "glm" ? Zap
-    : family.id === "grok" ? XIcon
-    : family.id === "deepseek" ? Fish
-    : family.id === "qwen" ? Aperture
-    : family.id === "kimi" ? Moon
-    : family.id === "llama" ? Shell
-    : family.id === "mistral" ? Wind
-    : family.id === "arena" ? Swords
-    : Bot;
+  const path = MODEL_ICON_PATHS[family.id];
+  if (path) {
+    return (
+      <span className="model-icon" data-family={family.id} title={family.label} style={{ color: family.color }}>
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true"><path d={path} /></svg>
+      </span>
+    );
+  }
+  const Icon = family.id === "arena" ? Swords : Bot;
   return (
-    <span className="model-icon" data-family={family.id} title={family.label}
-      style={{ color: family.color, background: `${family.color}1a`, width: size + 7, height: size + 7 }}>
-      <Icon size={size - 2} strokeWidth={2.2} />
+    <span className="model-icon" data-family={family.id} title={family.label} style={{ color: family.color }}>
+      <Icon size={size} strokeWidth={2} />
     </span>
   );
 }
@@ -2157,7 +2154,7 @@ function Time({ createdAt, exact }: { createdAt: number; exact: boolean }) {
 
 
 // Reference-pattern collapsible tool evidence (activity-stack classes).
-function ToolActivity({ name, status, detail, live = false }: { name: string; status: string; detail?: string; live?: boolean }) {
+function ToolActivity({ name, status, detail, live = false, createdAt }: { name: string; status: string; detail?: string; live?: boolean; createdAt?: number | null }) {
   const [openItem, setOpenItem] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const done = status === "completed" || status === "succeeded";
@@ -2178,6 +2175,7 @@ function ToolActivity({ name, status, detail, live = false }: { name: string; st
         <span className="activity-verb">{verb}</span>
         {summary && <span className="activity-summary">{summary}</span>}
         {live && !done ? <small className="activity-state">running</small> : !done && status ? <small className="activity-state">{status}</small> : null}
+        {createdAt ? <Time createdAt={createdAt} exact /> : null}
         {done && <Check size={12} className="success-text" />}
       </button>
       {openItem && (
