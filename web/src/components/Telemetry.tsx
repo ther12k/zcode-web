@@ -3,9 +3,10 @@
 // invented pricing), and the terminal drawer is read-only evidence of what
 // the agent actually executed — not a shell.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownRight, ArrowUpRight, Check, Coins, Copy, Download, Layers, LoaderCircle, SquareTerminal, Terminal, Trash2, X, Zap } from "lucide-react";
+import { ArrowDown, ArrowDownRight, ArrowUp, ArrowUpRight, Check, Coins, Copy, Download, Gauge, Layers, LoaderCircle, SquareTerminal, Terminal, Timer, Trash2, TriangleAlert, X, Zap } from "lucide-react";
 import { Dialog, IconButton } from "../ui";
 import type { TranscriptTurn } from "../api/client";
+import { computeTelemetry, filterRows, sortRows, type TelemetryFilter, type TelemetrySortKey } from "../lib/telemetryStats";
 
 function fmtTokens(n: number): string {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 10_000 ? `${Math.round(n / 1000)}k` : n.toLocaleString();
@@ -44,23 +45,37 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [filter, setFilter] = useState<TelemetryFilter>("all");
+  const [sortKey, setSortKey] = useState<TelemetrySortKey>("index");
+  const [sortDir, setSortDir] = useState<1 | -1>(1);
 
+  // ZWUI-100: median/p95, slowest/richest, failed counts, share — all from
+  // the pure stats module over measured loaded turns.
   const stats = useMemo(() => {
-    const measured = turns.filter((t) => (t.tokens || 0) > 0 || t.durationMs);
-    const loadedTotal = measured.reduce((a, t) => a + (t.tokens || 0), 0);
-    const liveTotal = liveTokens ? loadedTotal + liveTokens : loadedTotal;
-    const totalTimeMs = measured.reduce((a, t) => a + (t.durationMs || 0), 0);
-    const tokenTurns = measured.filter((t) => (t.tokens || 0) > 0);
-    const timeTurns = measured.filter((t) => (t.durationMs || 0) > 0);
-    const avgTurn = tokenTurns.length ? Math.round(loadedTotal / tokenTurns.length) : 0;
-    const speed = totalTimeMs > 0 && liveTotal > 0 ? Math.round(liveTotal / (totalTimeMs / 1000)) : 0;
-    const slowest = timeTurns.reduce<TranscriptTurn | null>((acc, t) => (!acc || (t.durationMs || 0) > (acc.durationMs || 0) ? t : acc), null);
-    const richest = tokenTurns.reduce<TranscriptTurn | null>((acc, t) => (!acc || (t.tokens || 0) > (acc.tokens || 0) ? t : acc), null);
+    const base = computeTelemetry(turns);
     return {
-      measured, totalTokens: liveTotal, loadedTotal, totalTimeMs,
-      avgTurn, speed, slowest, richest, liveIncluded: Boolean(liveTokens),
+      ...base,
+      measured: base.rows.map((r) => r.turn),
+      totalTokens: liveTokens ? base.loadedTotal + liveTokens : base.loadedTotal,
+      liveIncluded: Boolean(liveTokens),
     };
   }, [turns, liveTokens]);
+  const visibleRows = useMemo(
+    () => sortRows(filterRows(stats.rows, filter), sortKey, sortDir),
+    [stats.rows, filter, sortKey, sortDir],
+  );
+  const pct = (share: number) => (share >= 0.1 ? `${Math.round(share * 100)}%` : share > 0 ? `${(share * 100).toFixed(1)}%` : "—");
+  function toggleSort(key: TelemetrySortKey) {
+    if (key === sortKey) setSortDir((d) => (d === 1 ? -1 : 1));
+    else { setSortKey(key); setSortDir(key === "index" ? 1 : -1); }
+  }
+  const sortHead = (label: string, key: TelemetrySortKey, num = false) => (
+    <th key={key} className={num ? "num" : undefined} aria-sort={sortKey === key ? (sortDir === 1 ? "ascending" : "descending") : undefined}>
+      <button type="button" className="token-sort" onClick={() => toggleSort(key)} aria-label={`Sort by ${label}`}>
+        {label}{sortKey === key ? (sortDir === 1 ? <ArrowUp size={10} /> : <ArrowDown size={10} />) : null}
+      </button>
+    </th>
+  );
 
   const headlineTotal = sessionTotal ?? stats.totalTokens;
   const scopeLabel = sessionTotal != null
@@ -79,6 +94,11 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
       `Turns with telemetry: ${stats.measured.length} of ${totalTurns} in session`,
       `Total agent time: ${fmtDuration(stats.totalTimeMs)}`,
       `Average per loaded turn: ${stats.avgTurn.toLocaleString()} tokens`,
+      `Median turn: ${stats.medianTokens.toLocaleString()} tokens · p95: ${stats.p95Tokens.toLocaleString()} tokens`,
+      `Median duration: ${fmtDuration(stats.medianDurationMs)} · p95: ${fmtDuration(stats.p95DurationMs)}`,
+      stats.richest ? `Richest turn: #${stats.richest.index} (${stats.richest.tokens.toLocaleString()} tokens, ${pct(stats.richest.share)} of loaded total)` : "",
+      stats.slowest ? `Slowest turn: #${stats.slowest.index} (${fmtDuration(stats.slowest.durationMs)})` : "",
+      `Failed turns: ${stats.failedCount} · incomplete/in flight: ${stats.incompleteCount}`,
       stats.speed ? `Aggregate speed: ~${stats.speed.toLocaleString()} tokens/s` : "",
     ].filter(Boolean);
     try {
@@ -101,15 +121,26 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
         liveTurnTokens: stats.liveIncluded ? liveTokens : null,
         totalTimeMs: stats.totalTimeMs,
         averageTokensPerLoadedTurn: stats.avgTurn,
+        medianTokensPerLoadedTurn: stats.medianTokens,
+        p95TokensPerLoadedTurn: stats.p95Tokens,
+        medianDurationMs: stats.medianDurationMs,
+        p95DurationMs: stats.p95DurationMs,
+        richestTurn: stats.richest ? { index: stats.richest.index, tokens: stats.richest.tokens, shareOfLoaded: stats.richest.share } : null,
+        slowestTurn: stats.slowest ? { index: stats.slowest.index, durationMs: stats.slowest.durationMs } : null,
+        failedTurns: stats.failedCount,
+        incompleteTurns: stats.incompleteCount,
       },
-      turns: stats.measured.map((t, i) => ({
-        index: i + 1,
-        id: t.id || null,
-        role: t.role,
-        tokens: t.tokens || 0,
-        durationMs: t.durationMs || null,
-        tokensPerSecond: t.durationMs ? Math.round((t.tokens || 0) / (t.durationMs / 1000)) : null,
-        failed: Boolean(t.error),
+      turns: stats.rows.map((r) => ({
+        index: r.index,
+        id: r.turn.id || null,
+        role: r.turn.role,
+        tokens: r.tokens,
+        shareOfLoaded: r.share,
+        cumulativeShareOfLoaded: r.cumulativeShare,
+        durationMs: r.durationMs || null,
+        tokensPerSecond: r.speed,
+        failed: r.failed,
+        incomplete: r.incomplete,
       })),
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
@@ -146,30 +177,84 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
             <span><Layers size={13} className="green-text" />Avg / turn<b className="right">{fmtTokens(stats.avgTurn)}</b></span>
             <small>{stats.speed ? `~${fmtTokens(stats.speed)} tk/s aggregate` : "—"}</small>
           </div>
+          <div className="token-metric">
+            <span><Gauge size={13} className="cyan-text" />Median turn<b className="right">{fmtTokens(stats.medianTokens)}</b></span>
+            <small>p95 {fmtTokens(stats.p95Tokens)} tokens · median {fmtDuration(stats.medianDurationMs)}, p95 {fmtDuration(stats.p95DurationMs)}</small>
+          </div>
+          <div className="token-metric">
+            <span><Coins size={13} className="amber-text" />Richest turn<b className="right">{stats.richest ? `#${stats.richest.index} · ${fmtTokens(stats.richest.tokens)}` : "—"}</b></span>
+            <small>{stats.richest ? `${pct(stats.richest.share)} of loaded total` : "no measured turns"}{stats.slowest ? ` · slowest #${stats.slowest.index} (${fmtDuration(stats.slowest.durationMs)})` : ""}</small>
+          </div>
+          <div className="token-metric">
+            <span><TriangleAlert size={13} className="amber-text" />Failed<b className="right">{stats.failedCount}</b></span>
+            <small>{stats.incompleteCount} incomplete / in flight, of {stats.rows.length} measured</small>
+          </div>
         </div>
+        <p className="token-explain">
+          <Timer size={12} /> <b>Context vs cumulative:</b> “current context” is roughly what the next call
+          re-sends — the conversation size right now. “Cumulative” adds up every step, and each agentic
+          step re-feeds the whole context, so cumulative grows by about one context per step. It is a
+          usage/billing figure, not how big the conversation is. Per-turn shares below are of the loaded
+          turns only.
+        </p>
         <div className="token-table-wrap">
           <div className="token-table-head">
             <span>PER-TURN AUDIT — LOADED MESSAGES</span>
-            <span>{stats.measured.length} rows</span>
+            <span className="token-filters" role="group" aria-label="Filter turns">
+              {(["all", "failed", "top"] as TelemetryFilter[]).map((f) => (
+                <button key={f} type="button" aria-pressed={filter === f} className={filter === f ? "token-filter active" : "token-filter"} onClick={() => setFilter(f)}>
+                  {f === "all" ? "All" : f === "failed" ? `Failed (${stats.failedCount + stats.incompleteCount})` : "Top 10"}
+                </button>
+              ))}
+              <span>{visibleRows.length} rows</span>
+            </span>
           </div>
           <div className="token-table-scroll">
             <table className="token-table">
               <thead>
-                <tr><th>#</th><th>Role</th><th className="num">Tokens</th><th className="num">Duration</th><th className="num">Speed</th><th>Status</th></tr>
+                <tr>
+                  {sortHead("#", "index")}<th>Role</th>
+                  {sortHead("Tokens", "tokens", true)}
+                  {sortHead("Share", "share", true)}
+                  {sortHead("Duration", "durationMs", true)}
+                  {sortHead("Speed", "speed", true)}
+                  <th>Status</th>
+                </tr>
               </thead>
               <tbody>
-                {stats.measured.map((t, i) => (
-                  <tr key={t.id || i}>
-                    <td>{i + 1}</td>
-                    <td>{t.role === "user" ? "You" : "Zcode"}</td>
-                    <td className="num">{t.tokens ? t.tokens.toLocaleString() : "—"}</td>
-                    <td className="num">{fmtDuration(t.durationMs || 0)}</td>
-                    <td className="num">{t.tokens && t.durationMs ? `${Math.round(t.tokens / (t.durationMs / 1000))}/s` : "—"}</td>
-                    <td>{t.error ? <span className="failed-chip">failed</span> : t.incomplete ? <span className="muted">in flight</span> : "ok"}</td>
+                {visibleRows.map((r) => (
+                  <tr key={r.turn.id || r.index} className={[
+                    r.failed ? "token-row-failed" : "",
+                    stats.richest && r.index === stats.richest.index ? "token-row-richest" : "",
+                    r.incomplete ? "token-row-live" : "",
+                  ].join(" ").trim() || undefined}>
+                    <td>{r.index}</td>
+                    <td>{r.turn.role === "user" ? "You" : "Zcode"}</td>
+                    <td className="num">
+                      <span className="token-bar-cell">
+                        <span className="token-bar" style={{ width: `${stats.maxTokens ? Math.max(2, Math.round((r.tokens / stats.maxTokens) * 100)) : 0}%` }} aria-hidden="true" />
+                        <span>{r.tokens ? r.tokens.toLocaleString() : "—"}</span>
+                      </span>
+                    </td>
+                    <td className="num" title={`cumulative ${pct(r.cumulativeShare)} up to this turn`}>{pct(r.share)}</td>
+                    <td className="num">{fmtDuration(r.durationMs)}</td>
+                    <td className="num">{r.speed ? `${r.speed.toLocaleString()}/s` : "—"}</td>
+                    <td>{r.failed ? <span className="failed-chip">failed</span> : r.incomplete ? <span className="token-live"><span className="token-live-dot" aria-hidden="true" />in flight</span> : "ok"}</td>
                   </tr>
                 ))}
-                {!stats.measured.length && (
-                  <tr><td colSpan={6} className="token-empty">No telemetry yet — turns record usage when they finish.</td></tr>
+                {filter === "all" && stats.liveIncluded && (
+                  <tr className="token-row-live" aria-label="Live turn in flight">
+                    <td>•</td>
+                    <td>Zcode</td>
+                    <td className="num">{liveTokens?.toLocaleString()}</td>
+                    <td className="num">{pct(stats.totalTokens ? (liveTokens || 0) / stats.totalTokens : 0)}</td>
+                    <td className="num">—</td>
+                    <td className="num">—</td>
+                    <td><span className="token-live"><span className="token-live-dot" aria-hidden="true" />live</span></td>
+                  </tr>
+                )}
+                {!visibleRows.length && (
+                  <tr><td colSpan={7} className="token-empty">{stats.rows.length ? "No turns match this filter." : "No telemetry yet — turns record usage when they finish."}</td></tr>
                 )}
               </tbody>
             </table>

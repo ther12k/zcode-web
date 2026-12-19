@@ -256,8 +256,8 @@
 /* telemetry dialog: metrics and actions stay pinned; only the audit table
    rows scroll (sticky header) — the dialog never outgrows the viewport */
 .token-telemetry{display:flex;flex-direction:column;overflow:hidden}
-.token-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:9px;margin-bottom:16px;flex-shrink:0}
-.token-metric{border:1px solid #3c403a;border-radius:8px;background:#252724;padding:10px 11px}
+.token-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px;margin-bottom:10px;flex-shrink:0}
+.token-metric{border:1px solid #3c403a;border-radius:8px;background:#252724;padding:7px 9px}
 .token-metric>span{display:flex;align-items:center;gap:6px;font-size:12px;color:#9aa297}
 .token-metric>span>b{margin-left:auto;font-size:13.5px;font-weight:600;color:#d6dad5;font-variant-numeric:tabular-nums}
 .token-metric>small{display:block;margin-top:5px;font-size:11px;color:#7f8a82}
@@ -267,13 +267,35 @@
 .token-table-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .token-table thead th{position:sticky;top:0;z-index:1}
 .token-table{width:100%;border-collapse:collapse;font-size:12px}
-.token-table th{text-align:left;padding:7px 11px;background:#2c2f2b;color:#9aa297;font-weight:500;border-bottom:1px solid #3c403a;font-size:11px;letter-spacing:.4px}
-.token-table td{padding:6px 11px;border-bottom:1px solid #343733;color:#b6bcb4;font-variant-numeric:tabular-nums}
+.token-table th{text-align:left;padding:5px 9px;background:#2c2f2b;color:#9aa297;font-weight:500;border-bottom:1px solid #3c403a;font-size:11px;letter-spacing:.4px}
+.token-table td{padding:4px 9px;border-bottom:1px solid #343733;color:#b6bcb4;font-variant-numeric:tabular-nums}
 .token-table tr:last-child td{border-bottom:0}
 .token-table .num{text-align:right}
 .token-table td.failed-chip{border:1px solid #7c4937;background:#4b3428;color:#e5cdae;border-radius:3px;padding:0 4px;font-size:11px}
 .token-table .token-empty{text-align:center;color:#879084;font-style:italic;padding:22px}
-.token-actions{display:flex;gap:8px;margin-top:14px;flex-shrink:0}
+.token-actions{display:flex;gap:8px;margin-top:10px;flex-shrink:0}
+/* ZWUI-100 telemetry: explain, filters, sort, bars, live row */
+.token-explain{flex-shrink:0;margin:0 0 10px;padding:7px 9px;border:1px solid #3c403a;border-radius:8px;font-size:11.5px;line-height:1.45;color:#9aa297}
+.token-explain svg{vertical-align:-2px}
+.token-table-head{align-items:center;gap:8px;flex-wrap:wrap}
+.token-filters{display:flex;align-items:center;gap:5px;letter-spacing:0}
+.token-filter{border:1px solid #3c403a;background:transparent;color:#9aa297;border-radius:999px;padding:2px 8px;font-size:11px;cursor:pointer}
+.token-filter:hover{color:#d6dad5}
+.token-filter.active{background:#343733;color:#d6dad5;border-color:#555b52}
+.token-filter:focus-visible,.token-sort:focus-visible{outline:2px solid #97b2cb;outline-offset:1px}
+.token-sort{display:inline-flex;align-items:center;gap:2px;background:none;border:0;padding:0;color:inherit;font:inherit;letter-spacing:inherit;cursor:pointer}
+.token-table th.num .token-sort{flex-direction:row-reverse}
+.token-table tbody tr:hover td{background:#ffffff08}
+.token-bar-cell{position:relative;display:inline-block;min-width:92px;padding:1px 5px;border-radius:3px;overflow:hidden}
+.token-bar{position:absolute;inset:0 auto 0 0;background:#97b2cb2e;border-radius:3px}
+.token-bar-cell>span:last-child{position:relative}
+.token-row-richest td{color:#e8d9b0}
+.token-row-failed td{color:#e5cdae}
+.token-live{display:inline-flex;align-items:center;gap:5px;color:#a8c397}
+.token-live-dot{width:7px;height:7px;border-radius:50%;background:#7fb069;animation:token-pulse 1.4s ease-in-out infinite}
+@keyframes token-pulse{0%,100%{opacity:1}50%{opacity:.3}}
+@media(prefers-reduced-motion:reduce){.token-live-dot{animation:none}}
+
 .turn-tokens{background:transparent;padding:0;font-size:inherit;color:inherit}
 .turn-tokens:hover{text-decoration:underline}
 .chat-context .token-chip span{font-variant-numeric:tabular-nums}
@@ -282,7 +304,7 @@
 .terminal-item+.terminal-item{margin-top:2px}
 .terminal-item .terminal-live{margin-left:6px;color:#a3be90}
 .terminal-count{font-size:11px;color:#7f8a82;margin-right:6px;font-variant-numeric:tabular-nums}
-@media(max-width:560px){.token-metrics{grid-template-columns:1fr 1fr}.token-table th:nth-child(4),.token-table td:nth-child(4),.token-table th:nth-child(5),.token-table td:nth-child(5){display:none}}
+@media(max-width:560px){.token-metrics{grid-template-columns:1fr 1fr}.token-table th:nth-child(5),.token-table td:nth-child(5),.token-table th:nth-child(6),.token-table td:nth-child(6){display:none}.token-bar-cell{min-width:64px}}
 /* context bar: four controls (times, terminal, tokens, details) — let it
    scroll rather than squeeze at narrow widths */
 .chat-context>.details-toggle{flex-shrink:0;margin-left:0}
@@ -458,6 +480,11 @@ button:focus-visible,a:focus-visible{outline-color:#4c8dff}
 .token-table-head,.token-table th{background:#1e1e22;border-color:#2a2a2f}
 .token-table td{border-color:#26262b;color:#b7b7c0}
 .token-table-wrap,.token-actions+.token-table-wrap{border-color:#2a2a2f}
+.token-explain{border-color:#2a2a2f;color:#a7a7b3}
+.token-filter{border-color:#2e2e33;color:#a7a7b3}
+.token-filter.active{background:#242429;color:#ededf0;border-color:#3f3f46}
+.token-bar{background:#a9c5ff2e}
+.token-row-richest td{color:#f0d9a0}
 .amber-text{color:#f0b55a}.cyan-text{color:#a9c5ff}.violet-text{color:#b3a6ff}.green-text{color:#5fc87d}
 .success-text,.additions{color:#5fc87d}
 .deletions,.danger-text{color:#ef6b6b!important}
