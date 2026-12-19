@@ -146,10 +146,20 @@ export class AgentHost {
         { status: 503 },
       );
     }
-    const webDir = join(this.zcodeHome, "web");
-    mkdirSync(webDir, { recursive: true });
-    const personalPath = join(webDir, "provider_config.json");
-    this.refreshPersonalConfig(personalPath);
+    // Desktop parity (ZWUI-097): when the desktop app's own
+    // v2/provider_config.json exists it is the source of truth — use it
+    // directly so web and desktop share providers/models/keys exactly.
+    // The legacy cli/config.json translation is only a fallback for
+    // installs without a desktop config (it had drifted: different CCS
+    // endpoint/kind and missing models).
+    const desktopPath = join(this.zcodeHome, "v2", "provider_config.json");
+    let personalPath = desktopPath;
+    if (!existsSync(desktopPath)) {
+      const webDir = join(this.zcodeHome, "web");
+      mkdirSync(webDir, { recursive: true });
+      personalPath = join(webDir, "provider_config.json");
+      this.refreshPersonalConfig(personalPath);
+    }
     return {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",

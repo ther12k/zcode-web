@@ -389,6 +389,48 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
 // selector. Internal entries carry the provider apiKey (server-side only —
 // never send to the client). Returns [] when unconfigured.
 function listModels({ withKeys = false } = {}) {
+  // Desktop parity (ZWUI-097): list from the desktop app's
+  // v2/provider_config.json when present — same providers, order, names,
+  // models and reasoning levels as desktop. Legacy cli/config.json is the
+  // fallback only.
+  try {
+    const desktopPath = join(config.zcodeHome, "v2", "provider_config.json");
+    if (existsSync(desktopPath)) {
+      const doc = JSON.parse(readFileSync(desktopPath, "utf8"));
+      const cfg = doc?.config || {};
+      const rules = cfg.providerConfigRules?.providerRules || [];
+      const order = Array.isArray(cfg.providerOrder) ? cfg.providerOrder : [];
+      const sorted = [...rules].sort((a, b) => {
+        const ia = order.indexOf(a.providerId); const ib = order.indexOf(b.providerId);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      });
+      const modelRules = cfg.modelConfigRules?.providerModelRules || [];
+      const levelsFor = (pid, mid) => {
+        const r = modelRules.find((x) => x.providerId === pid && x.modelId === mid);
+        const values = r?.config?.optionSpecs?.reasoningLevel?.values;
+        return Array.isArray(values) && values.length ? values.map(String) : deriveReasoningLevels(pid, mid, null);
+      };
+      const def = cfg.defaultModelSelection;
+      const main = def?.providerId && def?.modelId ? `${def.providerId}/${def.modelId}` : null;
+      const out = [];
+      for (const rule of sorted) {
+        const pid = rule.providerId; if (!pid) continue;
+        const c = rule.config || {};
+        const ids = [...new Set([...(c.personalModelIds || []), ...(c.modelOrder || [])])];
+        for (const modelId of ids) {
+          const ref = `${pid}/${modelId}`;
+          const levels = levelsFor(pid, modelId);
+          out.push({
+            ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
+            model: modelId, displayName: modelId, isDefault: ref === main,
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["max", "high", "enabled"].includes(l)) || levels[levels.length - 1] } : {}),
+            ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
+          });
+        }
+      }
+      if (out.length) return out;
+    }
+  } catch { /* fall through to legacy */ }
   try {
     const cfg = JSON.parse(readFileSync(cliStatus().configPath, "utf8"));
     const providers = cfg.provider || {};
