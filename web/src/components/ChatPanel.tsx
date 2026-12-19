@@ -355,7 +355,7 @@ export function ChatPanel({
   useEffect(() => {
     if (!sessionId) { setServerQueue([]); return; }
     let alive = true;
-    const tick = () => { void client.sessionQueue(sessionId).then((d) => { if (alive) setServerQueue(d.queue ?? []); }).catch(() => {}); };
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.sessionQueue(sessionId).then((d) => { if (alive) setServerQueue(d.queue ?? []); }).catch(() => {}); };
     tick();
     const t = setInterval(tick, 4000);
     return () => { alive = false; clearInterval(t); };
