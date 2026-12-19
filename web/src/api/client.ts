@@ -419,7 +419,7 @@ export class ApiClient {
       body: JSON.stringify({ name, data }),
     });
   }
-  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string }) {
+  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string; confirmNewSession?: boolean }) {
     return this.request<ChatAccepted>("/api/chat", { method: "POST", body: JSON.stringify(input) });
   }
   job(jobId: string) {

@@ -28,7 +28,7 @@ process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-b
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
 
 const { JobManager, config } = await import("../server/zcode.js");
-const { translateLegacyProviders, resolveBuiltinProviderPath } = await import("../server/agent-host.mjs");
+const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError } = await import("../server/agent-host.mjs");
 const { ProtocolClient } = await import("../server/protocol-client.mjs");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -695,4 +695,136 @@ test("agent engine: stopping a turn sweeps its held permissions", async () => {
   } finally {
     await disposeManager(mgr);
   }
+});
+
+// Dot round1 P2: user-input resolution is bound to the exact
+// sessionId+requestId pair — a mismatched answer settles NOTHING.
+test("user input: mismatched sessionId is rejected and settles nothing (two stub sessions)", async () => {
+  const host = Object.create(AgentHost.prototype);
+  host.listeners = new Set();
+  host.pendingUserInputs = new Map();
+  host.pendingPermissions = new Map();
+  const settled = [];
+  for (const [requestId, sessionId] of [["req_a", "sess_A"], ["req_b", "sess_B"]]) {
+    host.pendingUserInputs.set(requestId, {
+      sessionId, timer: null, createdAt: Date.now(),
+      resolve: (r) => settled.push([requestId, r.action]),
+    });
+  }
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map([["stub", host]]) };
+  // answer addressed to sess_B but naming sess_A's request → 409, no settle
+  await assert.rejects(
+    () => mgr.resolveUserInput({ sessionId: "sess_B", requestId: "req_a", action: "accept", answers: { Q: "x" } }),
+    (e) => e.status === 409 && e.code === "USER_INPUT_SESSION_MISMATCH",
+  );
+  assert.equal(host.pendingUserInputs.size, 2, "both questions still pending after mismatch");
+  assert.deepEqual(settled, []);
+  // the correctly-addressed answer still works afterwards
+  const ok = await mgr.resolveUserInput({ sessionId: "sess_A", requestId: "req_a", action: "accept", answers: { Q: "x" } });
+  assert.equal(ok.action, "accept");
+  assert.deepEqual(settled, [["req_a", "accept"]]);
+  assert.equal(host.pendingUserInputs.has("req_b"), true, "the other session's question is untouched");
+});
+
+// Dot round1 P2: session-not-found is a STRUCTURED verdict only; message
+// text ("not found" / "expired") never reroutes into a fresh session, and
+// even a structured missing session needs explicit confirmation.
+test("ensureSession: structured session-not-found only, explicit confirm required", async () => {
+  assert.equal(isSessionNotFoundError({ code: "SESSION_NOT_FOUND", message: "gone" }), true);
+  assert.equal(isSessionNotFoundError({ code: -32000, message: "file not found; token expired" }), false);
+  assert.equal(isSessionNotFoundError({ message: "unknown session" }), false);
+
+  const mkHost = (resumeError) => {
+    const host = Object.create(AgentHost.prototype);
+    host.cwd = ROOT; host.sessions = new Map(); host.modelLevels = new Map();
+    host.listeners = new Set(); host.log = () => {};
+    host.calls = [];
+    host.client = { request: async (method) => {
+      host.calls.push(method);
+      if (method === "session/resume") throw resumeError;
+      if (method === "session/create") return { sessionId: "sess_new" };
+      return {};
+    } };
+    return host;
+  };
+
+  // unrelated failure whose MESSAGE says not-found/expired → RESUME_FAILED,
+  // and session/create is never attempted
+  const unrelated = mkHost(Object.assign(new Error("config file not found; auth token expired"), { code: -32000 }));
+  await assert.rejects(
+    () => unrelated.ensureSession({ resumeId: "sess_old", mode: "plan" }),
+    (e) => e.code === "RESUME_FAILED",
+  );
+  assert.equal(unrelated.calls.includes("session/create"), false);
+
+  // structured missing session WITHOUT explicit confirmation → held
+  const missing = mkHost(Object.assign(new Error("gone"), { code: "SESSION_NOT_FOUND" }));
+  await assert.rejects(
+    () => missing.ensureSession({ resumeId: "sess_old", mode: "plan" }),
+    (e) => e.code === "SESSION_NOT_FOUND_CONFIRM_REQUIRED",
+  );
+  assert.equal(missing.calls.includes("session/create"), false);
+
+  // structured missing + explicit confirmation → fresh session, honestly
+  const confirmed = mkHost(Object.assign(new Error("gone"), { code: "SESSION_NOT_FOUND" }));
+  const r = await confirmed.ensureSession({ resumeId: "sess_old", mode: "plan", confirmNewSession: true });
+  assert.equal(r.sessionId, "sess_new");
+  assert.equal(r.resumed, false);
+});
+
+// Dot round2 P2: held answers bind to the exact session+request pair on
+// BOTH paths — direct permission answers and the desktop-recovery
+// user-input path reject a mismatch with no state change.
+test("held answers: permission mismatch and recovered user-input mismatch settle nothing", async () => {
+  const mkHost = () => {
+    const host = Object.create(AgentHost.prototype);
+    host.listeners = new Set();
+    host.pendingUserInputs = new Map();
+    host.pendingPermissions = new Map();
+    return host;
+  };
+
+  // direct permission path
+  const host = mkHost();
+  const settled = [];
+  host.pendingPermissions.set("perm_a", {
+    sessionId: "sess_A", timer: null, createdAt: Date.now(),
+    params: { options: [{ optionId: "allowOnce", response: { decision: "allow" } }] },
+    resolve: (r) => settled.push(r.decision),
+  });
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map([["stub", host]]) };
+  await assert.rejects(
+    () => mgr.resolvePermission({ sessionId: "sess_B", requestId: "perm_a", optionId: "allowOnce" }),
+    (e) => e.status === 409 && e.code === "PERMISSION_SESSION_MISMATCH",
+  );
+  assert.equal(host.pendingPermissions.size, 1, "permission still pending after mismatch");
+  assert.deepEqual(settled, []);
+  const ok = await mgr.resolvePermission({ sessionId: "sess_A", requestId: "perm_a", optionId: "allowOnce" });
+  assert.equal(ok.decision, "allow");
+  assert.deepEqual(settled, ["allow"]);
+
+  // recovered user-input path: the question only appears on the host
+  // acquired for recovery, addressed to a DIFFERENT session
+  const recovered = mkHost();
+  const settled2 = [];
+  recovered.pendingUserInputs.set("req_x", {
+    sessionId: "sess_OTHER", timer: null, createdAt: Date.now(),
+    resolve: (r) => settled2.push(r.action),
+  });
+  recovered.ensureSession = async () => ({ sessionId: "sess_B", resumed: true });
+  const mgr2 = newManager();
+  mgr2.agentHosts = { hosts: new Map(), acquire: async () => recovered };
+  await assert.rejects(
+    () => mgr2.resolveUserInput({ sessionId: "sess_B", requestId: "req_x", action: "accept", answers: { Q: "x" }, cwd: ROOT }),
+    (e) => e.status === 409 && e.code === "USER_INPUT_SESSION_MISMATCH",
+  );
+  assert.equal(recovered.pendingUserInputs.size, 1, "recovered question still pending after mismatch");
+  assert.deepEqual(settled2, []);
+
+  // structured verdicts: numeric wire code qualifies, message text never
+  assert.equal(isSessionNotFoundError({ code: -32001, message: "unknown session sess_x" }), true);
+  assert.equal(isSessionNotFoundError({ code: -32000, message: "dependency not found; session expired" }), false);
+  assert.equal(isSessionNotFoundError({ data: { code: "session_not_found" }, message: "x" }), true);
 });

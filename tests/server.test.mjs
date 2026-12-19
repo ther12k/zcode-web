@@ -268,6 +268,33 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     });
     assert.equal(ok.status, 202);
   });
+
+  // Dot round1 P2: an unsupported mode is rejected, never silently coerced
+  // to Build; an omitted mode falls back to the safe plan mode.
+  it("rejects unsupported mode and defaults omitted mode to plan, never build", async () => {
+    const bad = await chat({ text: "hi", mode: "bogus-mode" });
+    assert.equal(bad.status, 400);
+    const err = await bad.json();
+    assert.equal(err.code, "BAD_MODE");
+    assert.ok(Array.isArray(err.modes) && err.modes.includes("plan"));
+
+    const absent = await fetch(`${BASE}/api/chat`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "hello no mode", cwd: join(ws, "proj") }),
+    });
+    assert.equal(absent.status, 202);
+    const body = await absent.json();
+    assert.equal(body.mode, "plan", "omitted mode must start in plan, not build");
+    // drain this job so later suites are not starved by maxJobs=3
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const j = await (await fetch(`${BASE}/api/jobs/${body.jobId}`, { headers: auth })).json();
+      if (["succeeded", "failed", "cancelled", "timeout"].includes(j.status)) break;
+      if (Date.now() > deadline) throw new Error("mode-default job did not settle");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  });
 });
 
 describe("model catalog", () => {
@@ -2620,5 +2647,107 @@ describe("ZWUI-105 project shell", () => {
     const audit = readFileSync(join(home, "web", "shell-audit.log"), "utf8");
     assert.ok(audit.includes('"event":"start"') && audit.includes('"event":"stop"'));
     assert.ok(!audit.includes("after-restart"), "audit must never record shell input");
+  });
+});
+
+// Dot round2: shell fail-closed without a token (P1) + spawn-error
+// finalization exactly once with capacity recovery (P2).
+describe("Dot round2 shell hardening", () => {
+  it("no token configured: every shell op/stream is refused, no shell created", async () => {
+    const home2 = mkdtempSync(join(tmpdir(), "zc-notoken-"));
+    const ws2 = mkdtempSync(join(tmpdir(), "zc-notoken-ws-"));
+    mkdirSync(join(ws2, "proj"), { recursive: true });
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(SERVER_ROOT, "server", "index.js")], {
+      env: {
+        ...process.env,
+        PORT: String(PORT + 21),
+        HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: "",
+        ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "scripts", "fake-cli.mjs"),
+        ZCODE_WORKSPACE_ROOT: ws2,
+        ZCODE_HOME: home2,
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const base = `http://127.0.0.1:${PORT + 21}`;
+    try {
+      // health is open in no-token mode; wait for OUR instance nonce
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        try {
+          const r = await fetch(`${base}/api/health`);
+          if (r.ok && (await r.json()).instance === nonce) break;
+        } catch { /* not up yet */ }
+        if (Date.now() > deadline) throw new Error("no-token server did not start");
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const proj = join(ws2, "proj");
+      const json = { "content-type": "application/json" };
+      const attempts = [
+        fetch(`${base}/api/shells?cwd=${encodeURIComponent(proj)}`),
+        fetch(`${base}/api/shells`, { method: "POST", headers: json, body: JSON.stringify({ cwd: proj }) }),
+        fetch(`${base}/api/shell-ticket`, { method: "POST", headers: json, body: JSON.stringify({ shellId: "12345678-1234-1234-1234-123456789abc" }) }),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc/stream`),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc/input`, { method: "POST", headers: json, body: JSON.stringify({ data: "id\n" }) }),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc`, { method: "DELETE" }),
+      ];
+      for (const r of await Promise.all(attempts)) {
+        assert.equal(r.status, 401, "shell route must fail closed without a token");
+        assert.equal((await r.json()).code, "SHELL_AUTH_REQUIRED");
+      }
+      // capability advertises the shell as unavailable, and no shell was
+      // ever created (no audit log written)
+      const cfg = await (await fetch(`${base}/api/config`)).json();
+      assert.equal(cfg.shell.available, false);
+      assert.equal(cfg.shell.authRequired, true);
+      assert.equal(existsSync(join(home2, "web", "shell-audit.log")), false, "no shell created in no-token mode");
+    } finally {
+      proc.kill("SIGTERM");
+      await new Promise((r) => proc.once("exit", r));
+      rmSync(home2, { recursive: true, force: true });
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  });
+
+  it("spawn error finalizes exactly once: status exited, capacity recovered", async () => {
+    const { ShellManager } = await import("../server/shell.js");
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const procs = [];
+    const spawnImpl = () => {
+      const proc = new EventEmitter();
+      proc.pid = undefined; // spawn failure: no pid
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.stdio = [proc.stdin, proc.stdout, proc.stderr, new PassThrough()];
+      procs.push(proc);
+      return proc;
+    };
+    const mgr = new ShellManager({ auditDir: null, spawnImpl });
+    try {
+      const view = mgr.create(tmpdir(), {});
+      assert.equal(view.status, "running");
+      const shell = mgr.get(view.id);
+      const exits = [];
+      shell.subscribers.add((ev) => { if (ev.kind === "exit") exits.push(ev); });
+      // error WITHOUT exit (the Dot case), then a late exit: exactly once
+      procs[0].emit("error", new Error("spawn python3 ENOENT"));
+      assert.equal(shell.status, "exited");
+      assert.match(shell.exitReason, /spawn failed/);
+      assert.equal(shell.pid, null);
+      procs[0].emit("exit", 1, null);
+      assert.equal(exits.length, 1, "exit published exactly once");
+      // capacity recovered: exited shells do not count as running
+      const running = mgr.list(tmpdir()).filter((s) => s.status === "running");
+      assert.equal(running.length, 0);
+      const view2 = mgr.create(tmpdir(), {});
+      assert.equal(view2.status, "running", "a new shell can start after spawn failure");
+      mgr.kill(view2.id);
+    } finally {
+      clearInterval(mgr.reaper);
+    }
   });
 });

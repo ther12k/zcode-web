@@ -187,6 +187,21 @@ function isAuthorized(req) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// ZWUI-105 / Dot round2 P1: the project shell is a full user shell, so it
+// is FAIL-CLOSED — unlike the rest of the API it never inherits the
+// "no token configured = authorized" local-dev posture. Without a
+// configured ZCODE_WEB_TOKEN there is no shell at all (the server bind
+// defaults to a network-facing address, so an unconfigured install must
+// not expose host authority); with one, every shell operation and stream
+// requires it (stream tickets are only issued to authorized callers).
+function shellAuthOk(req) {
+  return Boolean(TOKEN) && isAuthorized(req);
+}
+function shellCapabilityView() {
+  const cap = shellCapability();
+  return { ...cap, available: cap.available && Boolean(TOKEN), authRequired: true };
+}
+
 // Resolve and validate a project directory: must be an absolute path inside
 // one of the allowed roots, or a relative name resolved under the primary
 // workspace root. ZWUI-060: the containment verdict uses the REAL path, so a
@@ -694,8 +709,9 @@ async function handleApi(req, res, url) {
       // at pick time instead of after a full base64 round trip
       maxUploadBytes: config.maxUploadBytes,
       maxAttachments: MAX_ATTACHMENTS,
-      // ZWUI-105: project shell capability (python3 PTY helper on server)
-      shell: shellCapability(),
+      // ZWUI-105: project shell capability (python3 PTY helper on server);
+      // fail-closed without a configured token (Dot round2 P1)
+      shell: shellCapabilityView(),
     });
   }
 
@@ -1267,7 +1283,20 @@ async function handleApi(req, res, url) {
       }
     }
 
-    const mode = config.allowedModes.includes(body.mode) ? body.mode : (config.allowedModes.includes("build") ? "build" : config.allowedModes[0]);
+    // mode is never silently coerced to Build (Dot round1 P2): an explicit
+    // unsupported mode is a 400; omission falls back to the safest mode
+    // (plan), and if plan itself is not allowed the caller must choose.
+    let mode;
+    if (body.mode === undefined || body.mode === null || body.mode === "") {
+      mode = config.allowedModes.includes("plan") ? "plan" : null;
+      if (!mode) {
+        return sendJson(res, 400, { error: "mode is required (no safe default mode is allowed)", code: "BAD_MODE", modes: config.allowedModes });
+      }
+    } else if (config.allowedModes.includes(body.mode)) {
+      mode = body.mode;
+    } else {
+      return sendJson(res, 400, { error: `mode "${body.mode}" is not supported`, code: "BAD_MODE", modes: config.allowedModes });
+    }
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
     // ZWUI-101: an explicit model choice that does not resolve is an error,
     // never a silent fall-back to the session's previous model
@@ -1345,6 +1374,7 @@ async function handleApi(req, res, url) {
         modelBaseUrl: modelEntry?.baseURL || null,
         attachments,
         requestId,
+        confirmNewSession: body.confirmNewSession === true,
       });
       job.modelRef = modelEntry?.ref || null;
       return sendJson(res, replayed ? 200 : 202, {
@@ -1689,14 +1719,28 @@ async function handleApi(req, res, url) {
   }
 
 
-  // ZWUI-105 (#63): per-project interactive shell. Auth is the global
-  // bearer gate (SSE stream additionally accepts a single-use ticket);
-  // cwd is confined to allowed roots via safeCwd, exactly like chat.
+  // ZWUI-105 (#63): per-project interactive shell. FAIL-CLOSED auth
+  // (Dot round2 P1): a configured token is required for EVERY shell
+  // operation and stream — token unset means no shell, never the
+  // shared gate's authorized-by-default. SSE additionally accepts a
+  // single-use ticket, but tickets are only issued below to callers
+  // that already passed shellAuthOk. cwd is confined to allowed roots.
+  const isShellRoute = route === "/api/shells" || route === "/api/shell-ticket" || /^\/api\/shells\/[0-9a-f-]{16,64}(?:\/(?:input|resize|restart|stream))?$/.test(route);
+  if (isShellRoute && !shellAuthOk(req)) {
+    // the stream may still authenticate with its single-use ticket
+    const streamTicket = route.endsWith("/stream") ? url.searchParams.get("ticket") : null;
+    if (!(TOKEN && streamTicket)) {
+      return sendJson(res, 401, {
+        error: TOKEN ? "unauthorized" : "project shell requires ZCODE_WEB_TOKEN to be configured",
+        code: "SHELL_AUTH_REQUIRED",
+      });
+    }
+  }
   if (route === "/api/shells" && req.method === "GET") {
     let dir;
     try { dir = safeShellCwd(url.searchParams.get("cwd")); }
     catch { return sendJson(res, 400, { error: "cwd outside workspace root" }); }
-    return sendJson(res, 200, { cwd: dir, shells: shells.list(dir), capability: shellCapability() });
+    return sendJson(res, 200, { cwd: dir, shells: shells.list(dir), capability: shellCapabilityView() });
   }
   if (route === "/api/shells" && req.method === "POST") {
     let body;
@@ -1720,8 +1764,8 @@ async function handleApi(req, res, url) {
     }
     if (action === "stream" && req.method === "GET") {
       const ticket = url.searchParams.get("ticket");
-      const bearerOk = isAuthorized(req);
-      const ticketOk = !bearerOk && consumeSseTicket(ticket, shellId);
+      const bearerOk = shellAuthOk(req);
+      const ticketOk = Boolean(TOKEN) && !bearerOk && consumeSseTicket(ticket, shellId);
       if (!bearerOk && !ticketOk) {
         if (ticket) {
           res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });

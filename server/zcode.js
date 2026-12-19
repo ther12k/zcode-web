@@ -355,7 +355,7 @@ export class JobManager {
       // async on purpose: the API returns 202 immediately and the SSE stream
       // carries session events once the host is up; setup failures terminate
       // the job through the same terminal-event contract as the prompt path
-      this.startAgentJob(job, { text, mode, model, reasoningLevel });
+      this.startAgentJob(job, { text, mode, model, reasoningLevel, confirmNewSession: confirmNewSession === true });
       this.jobs.set(job.id, job);
       job.setStatus("running");
       return { job, replayed: false };
@@ -549,7 +549,7 @@ export class JobManager {
   // session/stop aborts the turn and the CLI itself tree-kills the turn's
   // tools (pinned-verified on 0.16.9) — no process kill, session stays
   // usable, host stays alive for the next message.
-  async startAgentJob(job, { text, mode, model, reasoningLevel }) {
+  async startAgentJob(job, { text, mode, model, reasoningLevel, confirmNewSession }) {
     let lastEventId = 0;
     const record = (event) => {
       event.id = ++lastEventId;
@@ -725,7 +725,7 @@ export class JobManager {
       host.listeners.add(listener);
       job.agent = { host, sessionId: job.resumeSessionId };
 
-      const { sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode });
+      const { sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode, confirmNewSession: confirmNewSession === true });
       job.sessionId = sessionId;
       job.agent.sessionId = sessionId;
       this.bySession.set(sessionId, job);
@@ -835,7 +835,10 @@ export class JobManager {
     }
     for (const host of candidates) {
       if (!host.pendingPermissions?.has(id)) continue;
-      const resolved = host.resolvePermission(id, optionId);
+      const resolved = host.resolvePermission(id, optionId, sessionId);
+      if (resolved === "mismatch") {
+        throw Object.assign(new Error(`permission request ${id} does not belong to session ${sessionId}`), { status: 409, code: "PERMISSION_SESSION_MISMATCH" });
+      }
       if (!resolved) {
         throw Object.assign(new Error(`unknown option "${optionId}" for permission request ${id}`), { status: 400, code: "BAD_PERMISSION_OPTION" });
       }
@@ -865,7 +868,12 @@ export class JobManager {
     const tryHosts = () => {
       for (const host of candidates) {
         if (!host.pendingUserInputs?.has(id)) continue;
-        const resolved = host.resolveUserInput(id, act, answers);
+        const resolved = host.resolveUserInput(id, act, answers, sessionId);
+        if (resolved === "mismatch") {
+          // exact sessionId+requestId binding: reject, settle nothing, and
+          // do not fall into desktop-recovery for someone else's question
+          throw Object.assign(new Error(`user input request ${id} does not belong to session ${sessionId}`), { status: 409, code: "USER_INPUT_SESSION_MISMATCH" });
+        }
         if (!resolved) {
           throw Object.assign(new Error("an accepted answer needs at least one non-empty answer"), { status: 400, code: "BAD_USER_INPUT" });
         }
@@ -891,7 +899,7 @@ export class JobManager {
           await new Promise((r) => setTimeout(r, 200));
         }
       } catch (e) {
-        if (e?.code === "BAD_USER_INPUT") throw e;
+        if (e?.code === "BAD_USER_INPUT" || e?.code === "USER_INPUT_SESSION_MISMATCH") throw e;
         // recovery is best-effort; fall through to the honest 404 below
       }
     }

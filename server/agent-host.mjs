@@ -106,6 +106,26 @@ export function resolveBuiltinProviderPath(cliEntry) {
   return null;
 }
 
+/** Structured session-not-found verdict ONLY (Dot round1 P2): the protocol
+ *  error frame carries {code, message, data} — message text is never a
+ *  classifier, so an unrelated failure mentioning "not found"/"expired"
+ *  (a missing file, an expired token) cannot masquerade as a missing
+ *  session and silently reroute the message into a fresh chat. */
+const SESSION_NOT_FOUND_CODES = new Set([
+  "session_not_found", "session-not-found", "sessionnotfound",
+  "session_unknown", "session-unknown", "unknown_session", "unknown-session",
+]);
+export function isSessionNotFoundError(e) {
+  const codes = [e?.code, e?.data?.code, e?.data?.kind, e?.data?.reason];
+  // -32001 is the agent-server's structured unknown-session code on the
+  // wire (see tests/fixtures/fake-agent-server.mjs); it is a code verdict,
+  // not message matching — a generic error merely MENTIONING an absent
+  // dependency/session in its message never qualifies.
+  return codes.some((c) =>
+    c === -32001 ||
+    (typeof c === "string" && SESSION_NOT_FOUND_CODES.has(c.trim().toLowerCase())));
+}
+
 export class AgentHost {
   constructor({ cwd, cliNode, cliEntry, zcodeHome, stderrSink, log }) {
     this.cwd = cwd;
@@ -345,9 +365,12 @@ export class AgentHost {
   }
 
   /** User's pick from the web UI: echo the chosen option's response payload. */
-  resolvePermission(requestId, optionId) {
+  resolvePermission(requestId, optionId, sessionId) {
     const record = this.pendingPermissions.get(String(requestId));
     if (!record) return null;
+    // bound to the exact session that raised it: a mismatched answer must
+    // settle NOTHING (Dot round1 P2, same class as user-input below)
+    if (sessionId !== undefined && record.sessionId !== String(sessionId || "")) return "mismatch";
     const original = (Array.isArray(record.params?.options) ? record.params.options : [])
       .find((o) => o && String(o.optionId) === String(optionId));
     if (!original) return false;
@@ -469,9 +492,12 @@ export class AgentHost {
 
   /** The web UI's answer: accept carries answers keyed by question text
    *  (multi-select joins labels with ", " — free-form "Other" text wins). */
-  resolveUserInput(requestId, action, answers) {
+  resolveUserInput(requestId, action, answers, sessionId) {
     const record = this.pendingUserInputs.get(String(requestId));
     if (!record) return null;
+    // bound to the exact sessionId+requestId pair that raised it: an answer
+    // addressed to another session settles NOTHING (Dot round1 P2)
+    if (sessionId !== undefined && record.sessionId !== String(sessionId || "")) return "mismatch";
     const normalized = String(action || "");
     if (normalized === "accept") {
       const clean = {};
@@ -541,7 +567,7 @@ export class AgentHost {
 
   /** Wait for storage/registry startup, then create-or-resume a session.
    *  strict: a failed resume throws instead of creating a fresh session. */
-  async ensureSession({ resumeId, mode, strict = false }) {
+  async ensureSession({ resumeId, mode, strict = false, confirmNewSession = false }) {
     // storage migration can take a moment on first boot of a new CLI version
     await this.client.request("runtime/capabilities", {}, 30_000).catch(() => null);
     const captureLevels = (result, sessionId) => {
@@ -575,14 +601,23 @@ export class AgentHost {
         }
       }
       if (!sessionId) {
-        const unknown = /not.?found|unknown session|no such session|expired/i.test(lastErr?.message || "");
-        if (strict || !unknown) {
+        // structured verdict only — never message-text matching (Dot P2)
+        const missing = isSessionNotFoundError(lastErr);
+        if (strict || !missing) {
           throw Object.assign(
             new Error(`Could not resume session ${resumeId}: ${lastErr?.message || "unknown error"}. Your message was NOT sent to a new session — retry sending.`),
             { code: "RESUME_FAILED" },
           );
         }
-        this.log(`agent-host: resume ${resumeId} unknown session; creating fresh session`);
+        if (!confirmNewSession) {
+          // a genuinely missing session still needs the user's explicit
+          // confirmation before the message lands in a brand-new chat
+          throw Object.assign(
+            new Error(`Session ${resumeId} no longer exists. Your message was NOT sent — confirm to start a new session and resend.`),
+            { code: "SESSION_NOT_FOUND_CONFIRM_REQUIRED", status: 409 },
+          );
+        }
+        this.log(`agent-host: resume ${resumeId} structured session-not-found + explicit confirm; creating fresh session`);
       }
     }
     if (!sessionId) {

@@ -65,9 +65,11 @@ const clampCols = (n) => Math.max(2, Math.min(500, Math.floor(Number(n) || 80)))
 const clampRows = (n) => Math.max(2, Math.min(300, Math.floor(Number(n) || 24)));
 
 export class ShellManager {
-  constructor({ auditDir } = {}) {
+  constructor({ auditDir, spawnImpl } = {}) {
     this.shells = new Map(); // id -> shell record
     this.auditDir = auditDir || null;
+    // injectable for the spawn-failure regression test (mocked spawn)
+    this.spawnImpl = spawnImpl || spawn;
     this.reaper = setInterval(() => this.reapIdle(), 30_000);
     this.reaper.unref();
   }
@@ -129,28 +131,44 @@ export class ShellManager {
   }
 
   spawn(shell) {
-    const proc = spawn("python3", [HELPER, shell.cwd, shell.shellPath, String(shell.cols), String(shell.rows)], {
+    const proc = this.spawnImpl("python3", [HELPER, shell.cwd, shell.shellPath, String(shell.cols), String(shell.rows)], {
       cwd: shell.cwd,
       env: shellEnv(shell.cwd),
       stdio: ["pipe", "pipe", "pipe", "pipe"], // fd3 = resize/kill control
     });
     shell.proc = proc;
-    shell.pid = proc.pid;
+    shell.pid = proc.pid ?? null;
     shell.status = "running";
     shell.exitCode = null;
     shell.exitReason = null;
     proc.stdout.on("data", (buf) => this.onOutput(shell, buf));
     proc.stderr.on("data", (buf) => this.onOutput(shell, buf));
-    proc.on("error", (err) => this.onOutput(shell, Buffer.from(`\r\n[zcode-web shell failed to start: ${err.message}]\r\n`)));
-    proc.on("exit", (code, signal) => {
-      if (shell.proc !== proc) return; // a restart already replaced it
-      shell.status = "exited";
-      shell.exitCode = code;
-      shell.exitReason = shell.exitReason || (signal ? `signal ${signal}` : "exited");
-      shell.pid = null;
-      this.publish(shell, { kind: "exit", exitCode: code, reason: shell.exitReason });
-      this.audit("exit", shell, { exitCode: code, reason: shell.exitReason });
+    // A spawn failure may emit "error" WITHOUT a following "exit" (Dot
+    // round2 P2): finalize the active spawn exactly once on whichever
+    // terminal signal arrives first, so a dead shell never stays listed
+    // as running or keeps occupying capacity.
+    proc.on("error", (err) => {
+      this.onOutput(shell, Buffer.from(`\r\n[zcode-web shell failed to start: ${err.message}]\r\n`));
+      this.finalizeSpawn(shell, proc, null, `spawn failed: ${err.message}`);
     });
+    proc.on("exit", (code, signal) => {
+      this.finalizeSpawn(shell, proc, code, signal ? `signal ${signal}` : "exited");
+    });
+  }
+
+  /** Terminal transition for one spawn generation, exactly once: a
+   *  restart/kill that already replaced shell.proc, or an error+exit
+   *  pair from the same proc, must not double-publish or double-audit. */
+  finalizeSpawn(shell, proc, exitCode, reason) {
+    if (shell.proc !== proc || shell.finalizedProc === proc) return false;
+    shell.finalizedProc = proc;
+    shell.status = "exited";
+    shell.exitCode = exitCode;
+    shell.exitReason = shell.exitReason || reason;
+    shell.pid = null;
+    this.publish(shell, { kind: "exit", exitCode, reason: shell.exitReason });
+    this.audit("exit", shell, { exitCode, reason: shell.exitReason });
+    return true;
   }
 
   onOutput(shell, buf) {
