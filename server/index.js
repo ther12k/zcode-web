@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1835,13 +1835,14 @@ const server = createServer(async (req, res) => {
 // session changes the recent signature; publish it so open web views
 // refresh the sidebar/transcript live instead of on the 10-30s polls.
 let storeSignature = null;
-const storeWatcher = setInterval(() => {
+let storeMtime = 0;
+function checkStoreChanged() {
   if (!jobs.realtime.subscriberCount) { storeSignature = null; return; }
   let rows;
   try {
     rows = store.recent(ALLOWED_ROOTS, 50);
   } catch {
-    return; // DB missing/locked: next tick retries, never crash the server
+    return; // DB missing/locked: next change retries, never crash the server
   }
   const signature = new Map(rows.map((r) => [r.id, `${r.updatedAt}|${r.title || ""}`]));
   if (storeSignature) {
@@ -1853,7 +1854,36 @@ const storeWatcher = setInterval(() => {
     }
   }
   storeSignature = signature;
-}, Number(process.env.ZCODE_STORE_WATCH_MS || 2000));
+}
+// Event-driven, not a tight poll: a 2s DB read loop collided with other
+// writers ("database is locked" in rollback-journal mode). fs.watch +
+// 400ms debounce queries only after a write burst settles; a slow mtime
+// fallback covers filesystems where watch events get dropped.
+let storeDebounce = null;
+const scheduleStoreCheck = () => {
+  if (storeDebounce) clearTimeout(storeDebounce);
+  storeDebounce = setTimeout(() => { storeDebounce = null; checkStoreChanged(); }, 400);
+  storeDebounce.unref();
+};
+try {
+  const dbPath = cliStatus().dbPath;
+  const watcher = watch(dirname(dbPath), (_event, filename) => {
+    if (!filename || String(filename).startsWith(basename(dbPath))) scheduleStoreCheck();
+  });
+  watcher.unref();
+} catch { /* DB dir may not exist yet — mtime fallback below still runs */ }
+const storeWatcher = setInterval(() => {
+  if (!jobs.realtime.subscriberCount) { storeSignature = null; storeMtime = 0; return; }
+  try {
+    const dbPath = cliStatus().dbPath;
+    const mtime = Math.max(
+      statSync(dbPath).mtimeMs,
+      existsSync(dbPath + "-wal") ? statSync(dbPath + "-wal").mtimeMs : 0,
+    );
+    if (mtime !== storeMtime) { storeMtime = mtime; scheduleStoreCheck(); }
+    else if (!storeSignature) checkStoreChanged(); // first subscriber: seed signature
+  } catch { /* DB not created yet */ }
+}, Number(process.env.ZCODE_STORE_WATCH_MS || 5000));
 storeWatcher.unref();
 
 server.listen(PORT, HOST, () => {

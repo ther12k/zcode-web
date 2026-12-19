@@ -375,6 +375,7 @@ export function ChatPanel({
     if (!sessionId) return;
     return realtime.subscribe((event) => {
       if (event.type === "resync") {
+        if (document.visibilityState !== "visible") return;
         void client.sessionQueue(sessionId).then((d) => setServerQueue(d.queue ?? [])).catch(() => {});
         setSyncTick((t) => t + 1);
         return;
@@ -383,9 +384,11 @@ export function ChatPanel({
         || (event.type === "session.updated" && (event.sessionIds || []).includes(sessionId));
       if (!mine) return;
       if (event.type === "queue.changed" && event.queue) setServerQueue(event.queue);
-      if (event.type === "job.done" || event.type === "job.started") {
-        void client.sessionQueue(sessionId).then((d) => setServerQueue(d.queue ?? [])).catch(() => {});
-      }
+      // hidden tab: no fetches (ZWUI-101/103 discipline) — the queue
+      // snapshot above is local state; transcript/subagent refresh waits
+      // for the visibility-return sync. job.started/done need no queue
+      // refetch either: queue.changed snapshots follow both (ZWUI-076).
+      if (document.visibilityState !== "visible") return;
       if (event.type === "session.updated" || event.type === "job.done") {
         // merge by turn id (no reload flash); a locally-attached run's own
         // stream is fresher, so only merge when this view isn't streaming

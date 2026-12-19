@@ -386,6 +386,7 @@ export function App() {
       if (timer) return; // debounce bursts (queue+started arrive together)
       timer = setTimeout(() => {
         timer = null;
+        if (document.visibilityState !== "visible") return; // hidden: no fetches
         refreshSessions();
         setRecentNonce((n) => n + 1);
       }, 250);
