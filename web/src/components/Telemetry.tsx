@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowDownRight, ArrowUp, ArrowUpRight, Check, Coins, Copy, Download, Gauge, Layers, LoaderCircle, SquareTerminal, Terminal, Timer, Trash2, TriangleAlert, X, Zap } from "lucide-react";
 import { Dialog, IconButton } from "../ui";
 import type { TranscriptTurn } from "../api/client";
-import { computeTelemetry, filterRows, sortRows, type TelemetryFilter, type TelemetrySortKey } from "../lib/telemetryStats";
+import { buildFeed, computeTelemetry, filterFeed, filterRows, sortRows, type FeedFilter, type TelemetryFilter, type TelemetrySortKey } from "../lib/telemetryStats";
 
 function fmtTokens(n: number): string {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 10_000 ? `${Math.round(n / 1000)}k` : n.toLocaleString();
@@ -48,6 +48,17 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
   const [filter, setFilter] = useState<TelemetryFilter>("all");
   const [sortKey, setSortKey] = useState<TelemetrySortKey>("index");
   const [sortDir, setSortDir] = useState<1 | -1>(1);
+  // ZWUI-102: Overview | Feed tabs; feed is sent/received detail per turn.
+  const [tab, setTab] = useState<"overview" | "feed">("overview");
+  const [feedFilter, setFeedFilter] = useState<FeedFilter>("all");
+  const [feedQuery, setFeedQuery] = useState("");
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [rawKeys, setRawKeys] = useState<Set<string>>(new Set());
+  const feed = useMemo(() => buildFeed(turns), [turns]);
+  const visibleFeed = useMemo(() => filterFeed(feed, feedFilter, feedQuery), [feed, feedFilter, feedQuery]);
+  const toggleKey = (set: Set<string>, key: string, apply: (s: Set<string>) => void) => {
+    const next = new Set(set); if (next.has(key)) next.delete(key); else next.add(key); apply(next);
+  };
 
   // ZWUI-100: median/p95, slowest/richest, failed counts, share — all from
   // the pure stats module over measured loaded turns.
@@ -154,6 +165,91 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
   return (
     <Dialog title="Token telemetry." subtitle="Measured usage — per turn, from the CLI's own records." onClose={onClose} xl>
       <div className="dialog-body token-telemetry">
+        <div className="token-tabs" role="tablist" aria-label="Telemetry views">
+          {(["overview", "feed"] as const).map((t) => (
+            <button key={t} type="button" role="tab" aria-selected={tab === t}
+              className={tab === t ? "token-tab active" : "token-tab"} onClick={() => setTab(t)}>
+              {t === "overview" ? "Overview" : `Feed (${feed.length})`}
+            </button>
+          ))}
+        </div>
+        {tab === "feed" ? (
+          <div className="token-feed-wrap">
+            <div className="token-table-head">
+              <span>SENT / RECEIVED — LOADED TURNS</span>
+              <span className="token-filters" role="group" aria-label="Filter feed">
+                {(["all", "sent", "received", "tool", "errors"] as FeedFilter[]).map((f) => (
+                  <button key={f} type="button" aria-pressed={feedFilter === f}
+                    className={feedFilter === f ? "token-filter active" : "token-filter"} onClick={() => setFeedFilter(f)}>
+                    {f === "all" ? "All" : f === "tool" ? "Tools" : f[0].toUpperCase() + f.slice(1)}
+                  </button>
+                ))}
+                <input className="token-feed-search" type="search" value={feedQuery} placeholder="Search feed…"
+                  aria-label="Search feed" onChange={(e) => setFeedQuery(e.target.value)} />
+                <span>{visibleFeed.length} entries</span>
+              </span>
+            </div>
+            <p className="token-feed-note">
+              Recorded data only. Per-turn model / mode / reasoning level, context tokens fed and
+              prompt/completion split are not recorded in the transcript — shown as unavailable, never estimated.
+            </p>
+            <div className="token-feed-scroll">
+              {visibleFeed.map((e) => {
+                const open = expanded.has(e.key);
+                const raw = rawKeys.has(e.key);
+                return (
+                  <article key={e.key} className={`token-feed-entry kind-${e.kind}${e.failed ? " failed" : ""}`}>
+                    <button type="button" className="token-feed-row" aria-expanded={open}
+                      onClick={() => toggleKey(expanded, e.key, setExpanded)}>
+                      <span className={`token-feed-kind kind-${e.kind}`}>
+                        {e.kind === "sent" ? <ArrowUpRight size={11} /> : e.kind === "tool" ? <Terminal size={11} /> : <ArrowDownRight size={11} />}
+                        {e.kind === "tool" ? e.toolName || "tool" : e.kind}
+                      </span>
+                      <span className="token-feed-preview">{e.preview || <em>(no text recorded)</em>}</span>
+                      <span className="token-feed-meta">
+                        #{e.turnIndex}
+                        {e.createdAt ? ` · ${new Date(e.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+                        {e.tokens ? ` · ${e.tokens.toLocaleString()} tk` : ""}
+                        {e.durationMs ? ` · ${fmtDuration(e.durationMs)}` : ""}
+                        {e.speed ? ` · ${e.speed.toLocaleString()}/s` : ""}
+                        {` · ${e.status}`}
+                      </span>
+                    </button>
+                    {open && (
+                      <div className="token-feed-detail">
+                        <dl>
+                          <div><dt>Turn</dt><dd>#{e.turnIndex} of {turns.length} loaded</dd></div>
+                          <div><dt>Timestamp</dt><dd>{e.createdAt ? new Date(e.createdAt).toLocaleString() : "unavailable"}</dd></div>
+                          <div><dt>Text size</dt><dd>{e.chars.toLocaleString()} chars{e.fileCount ? ` · ${e.fileCount} file(s)` : ""}</dd></div>
+                          {e.kind === "sent" && <>
+                            <div><dt>Model / mode / reasoning</dt><dd>unavailable per turn</dd></div>
+                            <div><dt>Context tokens fed</dt><dd>unavailable per turn</dd></div>
+                            <div><dt>Tool results fed back</dt><dd>unavailable (tool entries below show recorded calls)</dd></div>
+                          </>}
+                          {e.kind === "received" && <>
+                            <div><dt>Tokens (total)</dt><dd>{e.tokens ? e.tokens.toLocaleString() : "unavailable"} · prompt/completion split unavailable</dd></div>
+                            <div><dt>Reasoning</dt><dd>{e.reasoningChars ? `${e.reasoningChars.toLocaleString()} chars recorded (tokens unavailable)` : "none recorded"}</dd></div>
+                            <div><dt>Tool calls</dt><dd>{e.toolCount}</dd></div>
+                            <div><dt>Duration / speed</dt><dd>{fmtDuration(e.durationMs || 0)}{e.speed ? ` · ${e.speed.toLocaleString()} tk/s` : ""}</dd></div>
+                          </>}
+                          {e.kind === "tool" && <div><dt>Detail size</dt><dd>{e.chars.toLocaleString()} chars (args/result split unavailable)</dd></div>}
+                          <div><dt>Status</dt><dd>{e.status}</dd></div>
+                          {e.error && <div><dt>Error</dt><dd className="token-feed-error">{e.error}</dd></div>}
+                        </dl>
+                        <button type="button" className="token-filter" aria-pressed={raw}
+                          onClick={() => toggleKey(rawKeys, e.key, setRawKeys)}>{raw ? "Hide raw" : "Raw JSON"}</button>
+                        {raw
+                          ? <pre className="token-feed-raw">{JSON.stringify(e, null, 2)}</pre>
+                          : e.text && <pre className="token-feed-text">{e.text}</pre>}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+              {!visibleFeed.length && <p className="token-empty">No feed entries match.</p>}
+            </div>
+          </div>
+        ) : (<>
         <div className="token-metrics">
           {contextTokens != null && (
             <div className="token-metric">
@@ -260,6 +356,7 @@ export function TokenTelemetryDialog({ sessionId, title, turns, totalTurns, sess
             </table>
           </div>
         </div>
+        </>)}
         <div className="token-actions">
           <button className="secondary-button" onClick={() => void copySummary()}>
             {copied ? <Check size={13} className="success-text" /> : <Copy size={13} />}{copied ? "Copied" : "Copy summary"}

@@ -58,3 +58,36 @@ describe("telemetryStats (ZWUI-100)", () => {
     expect(sortRows(s.rows, "index", -1).map((r) => r.index)).toEqual([4, 3, 2, 1]);
   });
 });
+
+import { buildFeed, filterFeed } from "../telemetryStats";
+
+describe("telemetry feed (ZWUI-102)", () => {
+  const turns: TranscriptTurn[] = [
+    { id: "u1", role: "user", text: "fix the  bug\nplease", createdAt: 1000 },
+    {
+      id: "a1", role: "assistant", text: "done", reasoning: "thinking", tokens: 500, durationMs: 2000, createdAt: 3000,
+      tools: [{ name: "Bash", status: "completed", detail: "npm test ok" }, { name: "Read", status: "failed", detail: "nope" }],
+    },
+    { id: "a2", role: "assistant", text: "", tokens: 10, error: "provider boom" },
+  ];
+  it("builds sent/received/tool entries in order with recorded fields only", () => {
+    const feed = buildFeed(turns);
+    expect(feed.map((e) => e.kind)).toEqual(["sent", "received", "tool", "tool", "received"]);
+    expect(feed[0].preview).toBe("fix the bug please");
+    expect(feed[0].tokens).toBeNull(); // no invented split for the prompt
+    expect(feed[1].speed).toBe(250);
+    expect(feed[1].toolCount).toBe(2);
+    expect(feed[1].reasoningChars).toBe(8);
+    expect(feed[2].toolName).toBe("Bash");
+    expect(feed[3].failed).toBe(true);
+    expect(feed[4].status).toBe("failed");
+  });
+  it("filters by kind/errors and searches text", () => {
+    const feed = buildFeed(turns);
+    expect(filterFeed(feed, "sent", "")).toHaveLength(1);
+    expect(filterFeed(feed, "tool", "")).toHaveLength(2);
+    expect(filterFeed(feed, "errors", "").map((e) => e.turnIndex)).toEqual([2, 3]);
+    expect(filterFeed(feed, "all", "NPM TEST")).toHaveLength(1);
+    expect(filterFeed(feed, "all", "zzz")).toHaveLength(0);
+  });
+});

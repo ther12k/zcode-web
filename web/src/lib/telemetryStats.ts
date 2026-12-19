@@ -107,3 +107,99 @@ export function sortRows(rows: TelemetryRow[], key: TelemetrySortKey, dir: 1 | -
   const value = (r: TelemetryRow) => (key === "speed" ? r.speed ?? -1 : r[key]);
   return [...rows].sort((a, b) => (value(a) - value(b)) * dir || a.index - b.index);
 }
+
+// ZWUI-102: chronological sent/received feed over loaded turns. Recorded
+// fields only — per-turn model/mode/reasoning level, context tokens fed and
+// prompt/completion splits are NOT in the transcript, so entries label them
+// unavailable instead of inventing values.
+export type FeedKind = "sent" | "received" | "tool";
+export type FeedEntry = {
+  key: string;
+  kind: FeedKind;
+  /** 1-based position of the owning turn among loaded turns */
+  turnIndex: number;
+  createdAt: number | null;
+  preview: string;
+  /** full recorded text (prompt / assistant text / tool detail) */
+  text: string;
+  chars: number;
+  tokens: number | null;
+  durationMs: number | null;
+  speed: number | null;
+  status: string;
+  failed: boolean;
+  incomplete: boolean;
+  toolName: string | null;
+  toolCount: number;
+  reasoningChars: number;
+  fileCount: number;
+  error: string | null;
+};
+
+const previewOf = (text: string) => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 240 ? `${flat.slice(0, 240)}…` : flat;
+};
+
+export function buildFeed(turns: TranscriptTurn[]): FeedEntry[] {
+  const out: FeedEntry[] = [];
+  turns.forEach((turn, i) => {
+    const sent = turn.role === "user";
+    const tokens = turn.tokens || null;
+    const durationMs = turn.durationMs || null;
+    out.push({
+      key: `${turn.id || i}-${sent ? "sent" : "received"}`,
+      kind: sent ? "sent" : "received",
+      turnIndex: i + 1,
+      createdAt: turn.createdAt ?? null,
+      preview: previewOf(turn.text || ""),
+      text: turn.text || "",
+      chars: (turn.text || "").length,
+      tokens,
+      durationMs,
+      speed: tokens && durationMs ? Math.round(tokens / (durationMs / 1000)) : null,
+      status: turn.error ? "failed" : turn.incomplete ? "in flight" : "ok",
+      failed: Boolean(turn.error),
+      incomplete: Boolean(turn.incomplete),
+      toolName: null,
+      toolCount: turn.tools?.length || 0,
+      reasoningChars: (turn.reasoning || "").length,
+      fileCount: turn.files?.length || 0,
+      error: turn.error || null,
+    });
+    (turn.tools || []).forEach((tool, j) => {
+      out.push({
+        key: `${turn.id || i}-tool-${tool.callId || j}`,
+        kind: "tool",
+        turnIndex: i + 1,
+        createdAt: tool.createdAt ?? turn.createdAt ?? null,
+        preview: previewOf(tool.detail || ""),
+        text: tool.detail || "",
+        chars: (tool.detail || "").length,
+        tokens: null,
+        durationMs: null,
+        speed: null,
+        status: tool.status || "—",
+        failed: /fail|error/i.test(tool.status || ""),
+        incomplete: /start|running|pending/i.test(tool.status || ""),
+        toolName: tool.name,
+        toolCount: 0,
+        reasoningChars: 0,
+        fileCount: 0,
+        error: null,
+      });
+    });
+  });
+  return out;
+}
+
+export type FeedFilter = "all" | "sent" | "received" | "tool" | "errors";
+
+export function filterFeed(entries: FeedEntry[], filter: FeedFilter, query: string): FeedEntry[] {
+  const q = query.trim().toLowerCase();
+  return entries.filter((e) => {
+    if (filter === "errors" ? !(e.failed || e.error) : filter !== "all" && e.kind !== filter) return false;
+    if (!q) return true;
+    return [e.preview, e.text, e.toolName || "", e.status, e.error || ""].join("\n").toLowerCase().includes(q);
+  });
+}
