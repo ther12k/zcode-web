@@ -143,6 +143,7 @@ export type ToolCard = {
   name: string;
   status: string;
   detail: string;
+  createdAt?: number | null;
   /** AskUserQuestion only: structured questions persisted with the tool part */
   callId?: string;
   interactionId?: string;

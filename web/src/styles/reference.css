@@ -1259,3 +1259,8 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .project-tasks .task-dot{margin-top:6px}
 .project-tasks .task-title-wrap{gap:2px}
 .project-tasks .task-title-wrap time{font-size:11px;color:#737d70}
+
+/* timestamp on every chat bubble */
+.bubble-time{font-size:11px;color:#737d70;font-variant-numeric:tabular-nums;white-space:nowrap}
+.message-byline .bubble-time,.agent-byline .bubble-time{margin-left:2px}
+.queued-prompt-chip .bubble-time{color:#8a938a}

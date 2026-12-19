@@ -28,6 +28,7 @@ function toolSummary(part, interactionIds = new Map()) {
   const summary = {
     name: part.tool || "tool",
     status: part.state?.status || "unknown",
+    createdAt: Number(part.state?.time?.start) || null,
     detail: String(primary || JSON.stringify(input)).slice(0, 8000),
   };
   // AskUserQuestion is persisted as a tool part BEFORE the user answers,

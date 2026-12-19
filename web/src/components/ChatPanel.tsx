@@ -151,7 +151,7 @@ export function ChatPanel({
   // Desktop keeps follow-up prompts in a small client-side queue while the
   // current turn owns the session. They are immutable snapshots, so edits to
   // the next draft cannot mutate work that will be sent later.
-  const [queuedSubmissions, setQueuedSubmissions] = useState<Submission[]>([]);
+  const [queuedSubmissions, setQueuedSubmissions] = useState<Array<Submission & { queuedAt?: number }>>([]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -850,7 +850,7 @@ export function ChatPanel({
       text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
-    setQueuedSubmissions((q) => [...q, sub]);
+    setQueuedSubmissions((q) => [...q, { ...sub, queuedAt: Date.now() }]);
     setInput("");
     setAttachments([]);
     touchDraft();
@@ -1560,6 +1560,7 @@ export function ChatPanel({
           <article className="user-message-block echo" key={`echo-${run.requestId}`}>
             <div className="message-byline">
               <strong>You</strong>
+              {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
             </div>
             <div className="user-message">{run.submittedText}</div>
           </article>
@@ -1577,6 +1578,9 @@ export function ChatPanel({
           if (!latest?.questions) return null;
           return (
             <article className="agent-message" key={latest.callId || "pending-question"}>
+              <div className="agent-byline">
+                <Time createdAt={latest.createdAt || Date.now()} exact={exactTimes} />
+              </div>
               <div className="perm-stack">
                 <UserInputCard
                   client={client}
@@ -1588,7 +1592,7 @@ export function ChatPanel({
                     toolName: "AskUserQuestion",
                     prompt: "A question for you",
                     questions: latest.questions,
-                    createdAt: Date.now(),
+                    createdAt: latest.createdAt || Date.now(),
                   }}
                   resolution={null}
                   onNotify={onNotify}
@@ -1601,6 +1605,9 @@ export function ChatPanel({
         {/* a turn running in the desktop/CLI: progress row, no send */}
         {externalActive && !localBusy && (
           <article className="agent-message">
+            <div className="agent-byline">
+              {externalStartedAt ? <Time createdAt={externalStartedAt} exact={exactTimes} /> : null}
+            </div>
             <div className="working-message external-working">
               <LoaderCircle size={13} className="spin" />
               <span>Working for {externalStartedAt && externalTick ? <span className="working-elapsed">{formatDuration(Math.max(1000, externalTick - externalStartedAt))}</span> : "…"}<span className="thinking-dots"><i /><i /><i /></span></span>
@@ -1616,6 +1623,7 @@ export function ChatPanel({
         {(run.answer || run.reasoning || localBusy || run.error || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error) && (
           <article className="agent-message">
             <div className="agent-byline">
+              {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
               {/* no sender name — the chip carries only LIVE state:
                   the running timer, or the interrupted verdict after a stop.
                   A finished turn shows just the Completed footer summary */}
@@ -1836,6 +1844,7 @@ export function ChatPanel({
                 {queuedSubmissions.map((q, idx) => (
                   <span className="queued-prompt-chip" key={q.requestId} title={q.text}>
                     <Clock3 size={11} />
+                    {q.queuedAt ? <Time createdAt={q.queuedAt} exact={exactTimes} /> : null}
                     <button type="button" className="queued-prompt-text queued-prompt-edit" title="Edit this queued follow-up"
                       onClick={() => { setQueuedSubmissions((all) => all.filter((x) => x.requestId !== q.requestId)); setInput(q.text); touchDraft(); textarea.current?.focus(); }}>
                       {q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""} ✎
@@ -2120,7 +2129,7 @@ function Time({ createdAt, exact }: { createdAt: number; exact: boolean }) {
   const label = exact
     ? (new Date().toDateString() === d.toDateString() ? hhmm : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${hhmm}`)
     : relativeTime(createdAt);
-  return <time title={d.toLocaleString()}>{label}</time>;
+  return <time className="bubble-time" dateTime={d.toISOString()} title={d.toLocaleString()}>{label}</time>;
 }
 
 
