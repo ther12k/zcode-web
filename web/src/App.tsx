@@ -28,12 +28,15 @@ const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
+import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
 
 type SessionRow = {
   id: string; title: string; directory: string; updatedAt: number;
   /** ZWUI-082: a turn is live in this session from ANY writer (store flag) */
   active?: boolean;
+  /** ZWUI-104: queued sends waiting on this session (row badge) */
+  queueCount?: number;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
 };
 
@@ -365,6 +368,30 @@ export function App() {
       .then((r) => setSessions(r.sessions))
       .catch(() => setSessions([]));
   }, [cwd, client]);
+  // bumped after a rename / realtime event so the global recent list (and
+  // pinned rows that resolve titles from it) refreshes without a poll cycle
+  const [recentNonce, setRecentNonce] = useState(0);
+  // ZWUI-104: single realtime channel — connection dot + sidebar follows
+  // session/job/queue transitions live (polls remain as the fallback).
+  const realtimeSnap = useSyncExternalStore(subscribeRealtimeStatus, getRealtimeSnapshot, getRealtimeSnapshot);
+  useEffect(() => {
+    realtime.stop();
+    realtime.start();
+    return () => realtime.stop();
+  }, [token]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = realtime.subscribe((event) => {
+      if (!["session.updated", "job.queued", "job.started", "job.done", "queue.changed", "resync"].includes(event.type)) return;
+      if (timer) return; // debounce bursts (queue+started arrive together)
+      timer = setTimeout(() => {
+        timer = null;
+        refreshSessions();
+        setRecentNonce((n) => n + 1);
+      }, 250);
+    });
+    return () => { unsub(); if (timer) clearTimeout(timer); };
+  }, [refreshSessions]);
   const [compacting, setCompacting] = useState(false);
   const [renaming, setRenaming] = useState<{ title: string; busy: boolean } | null>(null);
 
@@ -439,9 +466,6 @@ export function App() {
   // global list still reads clearly. Re-selecting still merges the active
   // project's own sessions to the top via pinned/sort below.
   const [recent, setRecent] = useState<SessionRow[]>([]);
-  // bumped after a rename so the global recent list (and pinned rows that
-  // resolve titles from it) don't show the pre-rename title for a poll cycle
-  const [recentNonce, setRecentNonce] = useState(0);
   useEffect(() => {
     let alive = true;
     if (!cwd || sidebarView !== "sessions") return;
@@ -627,6 +651,14 @@ export function App() {
           {/* ZWUI-067: no unbacked "All changes saved" — this chip reports
               run activity, which IS known */}
           <span className="save-status">{runBusy ? <LoaderCircle size={12} className="spin" /> : null}<span>{runBusy ? "Working…" : ""}</span></span>
+          <span
+            className={`realtime-dot is-${realtimeSnap.status}`}
+            role="status"
+            aria-label={`Realtime ${realtimeSnap.status}`}
+            title={realtimeSnap.status === "live"
+              ? `Realtime live${realtimeSnap.lastEventAt ? ` · last event ${new Date(realtimeSnap.lastEventAt).toLocaleTimeString()}` : ""}`
+              : `Realtime ${realtimeSnap.status} — reconnecting, polls still cover updates`}
+          />
           <IconButton label={rightCollapsed ? "Show preview panel" : "Hide preview panel"} className="desktop-pane-button" onClick={() => setRightCollapsed(!rightCollapsed)}><PanelRight size={16} /></IconButton>
           <IconButton
             label={mobilePreview ? "Back to chat" : "Open preview panel"}
@@ -777,6 +809,7 @@ export function App() {
               pinnedSessions={prefs.pinnedSessions}
               hiddenSessions={prefs.hiddenSessions}
               sort={sidebarSort}
+              refreshKey={recentNonce}
               onSelectSession={selectSession}
               onSelectProject={(dir) => { updatePrefs({ rootPath: dir }); navigateToCwd(dir); }}
             />
@@ -1128,12 +1161,14 @@ function RenameDialog({ title, busy, onChange, onCancel, onSubmit }: {
   );
 }
 
-function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hiddenSessions, sort, onSelectSession, onSelectProject }: {
+function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hiddenSessions, sort, refreshKey, onSelectSession, onSelectProject }: {
   activeDirectory: string;
   activeSessionId: string | null;
   pinnedSessions: string[];
   hiddenSessions: string[];
   sort: "recent" | "name";
+  /** ZWUI-104: bumped on realtime events — refetch rows/badges live */
+  refreshKey?: number;
   onSelectSession: (id: string, directory: string) => void;
   onSelectProject: (dir: string) => void;
 }) {
@@ -1188,7 +1223,7 @@ function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hidde
       .then((j) => { if (alive) setRecentRows(j.sessions || []); })
       .catch((e) => { if (alive) setError((e as Error).message); });
     return () => { alive = false; };
-  }, [token]);
+  }, [token, refreshKey]);
 
   // Open the active session's project first so all of its sessions are
   // visible immediately; other projects load their full list on expand.
@@ -1248,6 +1283,7 @@ function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hidde
                       <span className="task-title-wrap">
                         <span className="task-title">{s.title || s.id}</span>
                         <time>{relativeTime(s.updatedAt)}{pinnedSessions.includes(s.id) ? " · pinned" : ""}</time>
+                        {!!s.queueCount && <span className="task-queue-badge" aria-label={`${s.queueCount} queued`}>{s.queueCount}</span>}
                       </span>
                     </button>
                   </div>
@@ -1263,7 +1299,7 @@ function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hidde
 }
 
 function SessionRow({ row, active, working, prefs, onSelect, onPin, onHide }: {
-  row: { id: string; title: string; updatedAt: number; directory: string };
+  row: { id: string; title: string; updatedAt: number; directory: string; queueCount?: number };
   active: boolean;
   /** a live run is attached to this session — the row shows the working loader */
   working?: boolean;
@@ -1302,6 +1338,7 @@ function SessionRow({ row, active, working, prefs, onSelect, onPin, onHide }: {
         <span className="task-title">{prefs.displayAliases[row.id] || row.title || row.id}</span>
         <span className="task-meta">
           <time>{relativeTime(row.updatedAt)}</time>
+          {!!row.queueCount && <span className="task-queue-badge" aria-label={`${row.queueCount} queued`}>{row.queueCount}</span>}
         </span>
       </button>
       <span className="task-row-actions">

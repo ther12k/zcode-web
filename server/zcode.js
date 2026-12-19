@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { AgentHostRegistry } from "./agent-host.mjs";
+import { RealtimeBus } from "./realtime.js";
 
 export const config = {
   cliEntry: process.env.ZCODE_CLI_ENTRY || "/opt/zcode/zcode.cjs",
@@ -154,6 +155,9 @@ export class JobManager {
     // Server-side (not tab state) so queued messages survive refresh and
     // are visible to every viewer; dispatched in order on terminal.
     this.sessionQueues = new Map(); // sessionId -> [{ job, opts }]
+    // ZWUI-104: one realtime bus for every session/job/queue transition,
+    // so any open web view follows live instead of polling (see realtime.js)
+    this.realtime = new RealtimeBus();
     // ZWUI-008: bounded replay buffers per job (SSE v2 Last-Event-ID)
     this.replayMax = Number(process.env.ZCODE_SSE_REPLAY_MAX || 4000);
     // Path 2: cwd -> agent-server host (lazily created — a registry at boot
@@ -217,6 +221,41 @@ export class JobManager {
       reasoningLevel: e.job.reasoningLevel,
       createdAt: e.job.createdAt,
     }));
+  }
+
+  /** ZWUI-104: publish a job lifecycle event on the realtime bus. */
+  emitJob(type, job, extra = {}) {
+    this.realtime.publish(type, {
+      sessionId: job.sessionId || job.resumeSessionId || null,
+      jobId: job.id,
+      status: job.status,
+      model: job.modelRef,
+      mode: job.mode,
+      reasoningLevel: job.reasoningLevel,
+      ...extra,
+    });
+  }
+
+  /** ZWUI-104: queue snapshot event — chips/panel/badge reconcile from it. */
+  emitQueue(sessionId) {
+    if (!sessionId) return;
+    this.realtime.publish("queue.changed", {
+      sessionId,
+      queue: this.queueForSession(sessionId),
+    });
+  }
+
+  /** ZWUI-104: edit a still-queued send's text in place (panel edit). */
+  editQueued(jobId, text) {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status !== "queued") return null;
+    const q = this.sessionQueues.get(job.sessionId) || [];
+    const entry = q.find((e) => e.job.id === jobId);
+    if (!entry) return null;
+    job.text = text;
+    entry.opts.text = text;
+    this.emitQueue(job.sessionId);
+    return this.queueForSession(job.sessionId);
   }
 
   /** Dispatch the next queued send for a session whose active job ended. */
@@ -286,6 +325,8 @@ export class JobManager {
         const q = this.sessionQueues.get(sessionId) || [];
         q.push({ job, opts: { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession } });
         this.sessionQueues.set(sessionId, q);
+        this.emitJob("job.queued", job, { position: q.length, text: String(text || "").slice(0, 200) });
+        this.emitQueue(sessionId);
         return { job, replayed: false, queued: true, position: q.length };
       }
     }
@@ -301,6 +342,12 @@ export class JobManager {
   /** Launch an accepted job now (immediate send or dequeued FIFO entry). */
   launch(job, { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, confirmNewSession }) {
     if (sessionId) this.bySession.set(sessionId, job);
+    // ZWUI-104: dequeued/immediate start is a live transition; the queue
+    // snapshot right after shows the remaining FIFO positions
+    queueMicrotask(() => {
+      this.emitJob("job.started", job, { text: String(text || "").slice(0, 200) });
+      this.emitQueue(job.sessionId || sessionId);
+    });
 
     // Path 2: long-lived agent-server engine with native cancellation.
     // Attachment jobs stay on the prompt engine (--attach is prompt-only).
@@ -358,6 +405,19 @@ export class JobManager {
         job.lines.shift();
       }
       job.publish(event);
+      // ZWUI-104: mirror onto the global bus as a compact summary (the
+      // per-job SSE keeps the full line; the bus carries type + tokens)
+      if (event.kind === "done") {
+        this.emitJob("job.done", job, { exitCode: event.exitCode ?? null });
+        this.emitQueue(job.sessionId);
+      } else if (event.kind === "line") {
+        const line = event.line || {};
+        const usage = line.payload?.usage || line.payload?.tokens || null;
+        this.emitJob("job.event", job, {
+          lineType: line.type || null,
+          ...(usage ? { tokens: usage.total ?? usage.totalTokens ?? null } : {}),
+        });
+      }
       return event;
     };
 
@@ -496,6 +556,19 @@ export class JobManager {
       job.lines.push(event);
       if (job.lines.length > this.replayMax) job.lines.shift();
       job.publish(event);
+      // ZWUI-104: mirror onto the global bus as a compact summary (the
+      // per-job SSE keeps the full line; the bus carries type + tokens)
+      if (event.kind === "done") {
+        this.emitJob("job.done", job, { exitCode: event.exitCode ?? null });
+        this.emitQueue(job.sessionId);
+      } else if (event.kind === "line") {
+        const line = event.line || {};
+        const usage = line.payload?.usage || line.payload?.tokens || null;
+        this.emitJob("job.event", job, {
+          lineType: line.type || null,
+          ...(usage ? { tokens: usage.total ?? usage.totalTokens ?? null } : {}),
+        });
+      }
       return event;
     };
 
@@ -893,6 +966,8 @@ export class JobManager {
     };
     job.lines.push(done);
     job.publish(done);
+    this.emitJob("job.done", job, { exitCode: null });
+    this.emitQueue(job.sessionId);
     setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
   }
 
@@ -925,6 +1000,8 @@ export class JobManager {
       if (i >= 0) q.splice(i, 1);
       if (!q.length) this.sessionQueues.delete(job.sessionId);
       job.setStatus("cancelled");
+      this.emitJob("job.done", job, { exitCode: null });
+      this.emitQueue(job.sessionId);
       return true;
     }
     if (job.status === "stopping") return true;

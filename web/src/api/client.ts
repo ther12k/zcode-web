@@ -134,6 +134,8 @@ export type SessionInfo = {
   subagents?: { id: string; label?: string; agentType?: string; model?: string; status: string; phase?: string; title?: string }[];
   lastModel?: { providerId: string; modelId: string; variant?: string; mode?: string } | null;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
+  /** ZWUI-104: server-queued sends waiting on this session (sidebar badge) */
+  queueCount?: number;
 };
 
 /** One row of the agent's todo checklist (the desktop's Progress list). */
@@ -408,6 +410,13 @@ export class ApiClient {
     return this.request<{ sessionId: string; activeJobId: string | null; queue: QueuedSend[] }>(
       `/api/sessions/${encodeURIComponent(id)}/queue`,
     );
+  }
+  /** ZWUI-104: edit a still-queued send from the queue panel. */
+  editQueuedSend(jobId: string, text: string) {
+    return this.request<{ ok: boolean; queue: QueuedSend[] }>(`/api/jobs/${jobId}/queued`, {
+      method: "PATCH",
+      body: JSON.stringify({ text }),
+    });
   }
   cancelJob(jobId: string) {
     return this.request<{ canceled: boolean }>(`/api/jobs/${jobId}/cancel`, { method: "POST", body: "{}" });

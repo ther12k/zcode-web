@@ -1361,3 +1361,17 @@ body.is-col-resizing .workspace-main{pointer-events:none}
   .dialog{max-height:calc(100dvh - 26px)}
   .dialog-body{overflow-y:auto;min-height:0;overscroll-behavior:contain}
 }
+
+/* ZWUI-104: realtime connection dot, queue panel/badge, optimistic send */
+.realtime-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;background:#8a938a;opacity:.7}
+.realtime-dot.is-live{background:#7bc47f;box-shadow:0 0 7px #7bc47f88;opacity:1;animation:pulse 2.4s infinite}
+.realtime-dot.is-connecting{background:#f0b55a;box-shadow:0 0 7px #f0b55a66;opacity:1;animation:pulse 1s infinite}
+.realtime-dot.is-offline{background:#c46a6a;opacity:1}
+.task-queue-badge{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;margin-left:5px;border-radius:8px;background:#53624c;color:#dcebd2;font-size:10px;font-weight:600;line-height:1;vertical-align:middle}
+.queue-panel{align-items:flex-start}
+.queued-item-edit,.queued-item-save{background:transparent;border:0;color:#8e9e86;font-size:10px;padding:0 2px;cursor:pointer;border-radius:2px;line-height:1}
+.queued-item-edit:hover,.queued-item-save:hover{color:#e5f0dc;background:#3f4c39}
+.queue-edit-input{background:#1f251d;border:1px solid #53624c;border-radius:4px;color:#e5f0dc;font-size:11px;padding:2px 5px;min-width:140px;max-width:220px}
+.optimistic-send{opacity:.75}
+.sending-label{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#9eaf94}
+.working-tokens{color:#9eaf94}

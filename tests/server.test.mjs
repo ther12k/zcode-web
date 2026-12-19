@@ -1082,6 +1082,101 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
   });
 
+  it("ZWUI-104: realtime channel replays with resume cursor, no dup; queued edit + queueCount", async () => {
+    const readRealtime = async (cursor, ms) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), ms);
+      const events = [];
+      try {
+        const r = await fetch(`${BASE}/api/realtime?lastEventId=${cursor}`, {
+          headers: { authorization: `Bearer ${TOKEN}` }, signal: ctrl.signal,
+        });
+        assert.equal(r.status, 200);
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n\n")) !== -1) {
+            const frame = buf.slice(0, nl); buf = buf.slice(nl + 2);
+            const line = frame.split("\n").find((l) => l.startsWith("data:"));
+            if (line) events.push(JSON.parse(line.slice(5)));
+          }
+        }
+      } catch { /* abort closes the window */ } finally { clearTimeout(timer); }
+      return events;
+    };
+    // unauthenticated realtime is refused
+    const r401 = await fetch(`${BASE}/api/realtime`);
+    assert.equal(r401.status, 401);
+    await r401.text();
+
+    // earlier tests may still hold job slots briefly — retry through 429
+    const chatRetry = async (body) => {
+      for (let i = 0; i < 50; i++) {
+        const r = await chat(body);
+        if (r.status !== 429) return r;
+        await r.text();
+        await new Promise((res) => setTimeout(res, 200));
+      }
+      throw new Error("chat stayed 429");
+    };
+    const r1 = await chatRetry({ text: "slowfirst realtime run", sessionId: "sess_realtime_test" });
+    const j1 = await r1.json();
+    const r2 = await chatRetry({ text: "realtime queued one", sessionId: "sess_realtime_test" });
+    const j2 = await r2.json();
+    assert.equal(j2.queued, true);
+
+    // queue panel edit
+    const rEdit = await fetch(`${BASE}/api/jobs/${j2.jobId}/queued`, {
+      method: "PATCH", headers: auth, body: JSON.stringify({ text: "realtime queued EDITED" }),
+    });
+    assert.equal(rEdit.status, 200);
+    assert.match((await rEdit.json()).queue[0].text, /EDITED/);
+    // editing a non-queued job is a 404, not a silent rewrite
+    const rEditBad = await fetch(`${BASE}/api/jobs/${j1.jobId}/queued`, {
+      method: "PATCH", headers: auth, body: JSON.stringify({ text: "nope" }),
+    });
+    assert.equal(rEditBad.status, 404);
+    await rEditBad.text();
+
+    const first = (await readRealtime(0, 900)).filter((e) => typeof e.seq === "number");
+    assert.ok(first.length > 0, "realtime events replayed");
+    const seqs = first.map((e) => e.seq);
+    assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), "monotonic seq");
+    assert.equal(new Set(seqs).size, seqs.length, "no duplicate seq");
+    assert.ok(first.some((e) => e.type === "job.queued" && e.sessionId === "sess_realtime_test"));
+    assert.ok(first.some((e) => e.type === "queue.changed" && e.sessionId === "sess_realtime_test"));
+    const mid = seqs[Math.floor(seqs.length / 2)];
+    const resumed = (await readRealtime(mid, 700)).filter((e) => typeof e.seq === "number");
+    assert.ok(resumed.every((e) => e.seq > mid), "resume excludes already-seen events");
+
+    // ticket path (EventSource cannot set headers): single-use
+    const rTicket = await fetch(`${BASE}/api/realtime-ticket`, { method: "POST", headers: auth, body: "{}" });
+    const { ticket } = await rTicket.json();
+    assert.ok(ticket);
+    const ctrl = new AbortController();
+    const rSse = await fetch(`${BASE}/api/realtime?ticket=${ticket}`, { signal: ctrl.signal });
+    assert.equal(rSse.status, 200);
+    ctrl.abort();
+    await rSse.text().catch(() => "");
+    // replayed ticket gets the explicit ticket-expired marker
+    const rReplay = await fetch(`${BASE}/api/realtime?ticket=${ticket}`);
+    assert.match(await rReplay.text(), /ticket-expired/);
+
+    await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
+    await fetch(`${BASE}/api/jobs/${j1.jobId}/cancel`, { method: "POST", headers: auth });
+    // settle before the next test claims a job slot (maxJobs is small)
+    for (let i = 0; i < 50; i++) {
+      const st = await (await fetch(`${BASE}/api/jobs/${j1.jobId}`, { headers: auth })).json();
+      if (["succeeded", "failed", "cancelled", "timeout"].includes(st.status)) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+  });
+
   it("job cancellation transitions to stopping then process close finalizes cancelled and done event", async () => {
     const r = await chat({ text: "slowfirst to be cancelled" });
     assert.equal(r.status, 202);

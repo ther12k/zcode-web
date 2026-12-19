@@ -12,6 +12,7 @@ import { PermissionCard } from "./PermissionCard";
 import { UserInputCard } from "./UserInputCard";
 import { isTerminal } from "../state/run";
 import * as runs from "../state/runManager";
+import { realtime } from "../state/realtime";
 import { snapshotSubmission, mayClearDraft, dequeueAfterSuccess, type Submission } from "../lib/submission";
 import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type ScannedIssueRef } from "../lib/issueRefs";
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
@@ -156,6 +157,8 @@ export function ChatPanel({
   // ZWUI-101: sends queued SERVER-side (other tab/writer, or this tab after
   // refresh) — chips come from the server, so they survive reload
   const [serverQueue, setServerQueue] = useState<QueuedSend[]>([]);
+  // ZWUI-104: inline edit of a server-queued send in the queue panel
+  const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
   // right rail) — running vs finished chips, polled while visible
   const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
@@ -362,6 +365,34 @@ export function ChatPanel({
     tick();
     const t = setInterval(tick, 4000);
     return () => { alive = false; clearInterval(t); };
+  }, [sessionId, client]);
+
+  // ZWUI-104: realtime events reconcile this view instantly — queue
+  // snapshots replace the chips, a desktop-written turn merges into the
+  // transcript, sub-agents refresh. The polls above stay as fallback for
+  // a dropped channel (dot in the topbar says which mode we're in).
+  useEffect(() => {
+    if (!sessionId) return;
+    return realtime.subscribe((event) => {
+      if (event.type === "resync") {
+        void client.sessionQueue(sessionId).then((d) => setServerQueue(d.queue ?? [])).catch(() => {});
+        setSyncTick((t) => t + 1);
+        return;
+      }
+      const mine = event.sessionId === sessionId
+        || (event.type === "session.updated" && (event.sessionIds || []).includes(sessionId));
+      if (!mine) return;
+      if (event.type === "queue.changed" && event.queue) setServerQueue(event.queue);
+      if (event.type === "job.done" || event.type === "job.started") {
+        void client.sessionQueue(sessionId).then((d) => setServerQueue(d.queue ?? [])).catch(() => {});
+      }
+      if (event.type === "session.updated" || event.type === "job.done") {
+        // merge by turn id (no reload flash); a locally-attached run's own
+        // stream is fresher, so only merge when this view isn't streaming
+        if (!localBusyRef.current) setSyncTick((t) => t + 1);
+        void client.session(sessionId, 1, 0).then((d) => setSubagents(d.session.subagents || [])).catch(() => {});
+      }
+    });
   }, [sessionId, client]);
 
   useEffect(() => {
@@ -1599,10 +1630,13 @@ export function ChatPanel({
         {/* instant echo of the prompt just sent — the transcript only
             commits it when the run's messages land */}
         {echoVisible && (
-          <article className="user-message-block echo" key={`echo-${run.requestId}`}>
+          <article className={`user-message-block echo ${run.phase === "submitting" ? "optimistic-send" : ""}`} key={`echo-${run.requestId}`}>
             <div className="message-byline">
               <strong>You</strong>
               {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
+              {run.phase === "submitting" && (
+                <span className="sending-label" role="status"><LoaderCircle size={11} className="spin" />sending…</span>
+              )}
             </div>
             <div className="user-message">{run.submittedText}</div>
           </article>
@@ -1802,7 +1836,7 @@ export function ChatPanel({
 
         {localBusy && (
           <div className="working-message" role="status">
-            <span>Working for {run.submittedAt ? formatDuration(Math.max(1000, (externalTick || run.submittedAt) - run.submittedAt)) : "…"}<span className="thinking-dots"><i /><i /><i /></span></span>
+            <span>Working for {run.submittedAt ? formatDuration(Math.max(1000, (externalTick || run.submittedAt) - run.submittedAt)) : "…"}{liveTokens ? <span className="working-tokens"> · {(liveTokens / 1000).toFixed(1)}k tokens</span> : null}<span className="thinking-dots"><i /><i /><i /></span></span>
           </div>
         )}
       </div>
@@ -1892,7 +1926,7 @@ export function ChatPanel({
         )}
         <div className={`composer ${busy ? "composer-working" : ""}`}>
           {serverQueue.length > 0 && (
-            <div className="queued-prompts" aria-live="polite">
+            <div className="queued-prompts queue-panel" aria-live="polite" aria-label="Queued sends">
               <span className="queued-prompts-label">
                 <Clock3 size={12} />
                 {serverQueue.length} queued on server — sends after the current turn
@@ -1901,8 +1935,42 @@ export function ChatPanel({
                 {serverQueue.map((q) => (
                   <span className="queued-prompt-chip" key={q.jobId} title={q.text}>
                     <Clock3 size={11} />#{q.position}
-                    <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
-                    <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                    {editingQueued?.jobId === q.jobId ? (
+                      <>
+                        <input
+                          className="queue-edit-input"
+                          aria-label="Edit queued text"
+                          value={editingQueued.text}
+                          autoFocus
+                          onChange={(e) => setEditingQueued({ jobId: q.jobId, text: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const text = editingQueued.text.trim();
+                              if (text) void client.editQueuedSend(q.jobId, text)
+                                .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
+                                .catch(() => setEditingQueued(null));
+                            }
+                            if (e.key === "Escape") setEditingQueued(null);
+                          }}
+                        />
+                        <button type="button" className="queued-item-save" aria-label="Save queued edit"
+                          onClick={() => {
+                            const text = editingQueued.text.trim();
+                            if (!text) return;
+                            void client.editQueuedSend(q.jobId, text)
+                              .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
+                              .catch(() => setEditingQueued(null));
+                          }}>Save</button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
+                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                        <button type="button" className="queued-item-edit" aria-label={`Edit queued send: ${q.text.slice(0, 20)}`}
+                          onClick={() => setEditingQueued({ jobId: q.jobId, text: q.text })}>✎</button>
+                      </>
+                    )}
                     <button type="button" className="queued-item-remove" aria-label={`Cancel queued send: ${q.text.slice(0, 20)}`}
                       onClick={() => { void client.cancelJob(q.jobId).then(() => setServerQueue((all) => all.filter((x) => x.jobId !== q.jobId))).catch(() => {}); }}>✕</button>
                   </span>

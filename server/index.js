@@ -716,7 +716,7 @@ async function handleApi(req, res, url) {
     try {
       // ZWUI-082: per-row live flag from the shared store — the sidebar's
       // working loader must reflect ANY writer (desktop/CLI/web)
-      const sessions = store.list(dir).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+      const sessions = store.list(dir).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
       return sendJson(res, 200, { cwd: dir, sessions });
     } catch (e) {
       // ZWUI-018: real DB failures are 5xx with the reason — never an empty list
@@ -1376,14 +1376,14 @@ async function handleApi(req, res, url) {
         // no root → latest across every allowed root (search dialog's
         // "latest 50 sessions" empty state)
         // ZWUI-082: active flag per row — any writer (desktop/CLI/web)
-        const sessions = store.recent(ALLOWED_ROOTS, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+        const sessions = store.recent(ALLOWED_ROOTS, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
         return sendJson(res, 200, { sessions });
       }
       const abs = resolve(rootParam);
       if (!ALLOWED_ROOTS.some((r) => abs === r || abs.startsWith(r + sep))) {
         return sendJson(res, 403, { error: "root outside allowed roots" });
       }
-      const sessions = store.recentUnder(abs, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+      const sessions = store.recentUnder(abs, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
       return sendJson(res, 200, { sessions });
     } catch (e) {
       const status = e.code === "DB_MISSING" ? 503 : 500;
@@ -1653,6 +1653,61 @@ async function handleApi(req, res, url) {
     return sendJson(res, canceled ? 200 : 404, canceled ? { canceled: true } : { error: "job not found or already finished" });
   }
 
+  // ZWUI-104: edit a still-queued send from the queue panel
+  const queuedEditMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/queued$/);
+  if (queuedEditMatch && req.method === "PATCH") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const text = String(body.text || "").trim();
+    if (!text) return sendJson(res, 400, { error: "text required" });
+    const queue = jobs.editQueued(queuedEditMatch[1], text);
+    if (!queue) return sendJson(res, 404, { error: "queued job not found" });
+    return sendJson(res, 200, { ok: true, queue });
+  }
+
+  // ZWUI-104: realtime ticket (same single-use ticket discipline as the
+  // per-job SSE; scope key is the literal "realtime")
+  if (route === "/api/realtime-ticket" && req.method === "POST") {
+    return sendJson(res, 200, { ticket: issueSseTicket("realtime") });
+  }
+
+  // ZWUI-104: the single realtime channel. Replay from the client's
+  // cursor first (gap -> explicit resync marker), then live events.
+  // Auth: bearer or single-use ?ticket= (EventSource cannot set headers).
+  if (route === "/api/realtime" && req.method === "GET") {
+    const ticket = url.searchParams.get("ticket");
+    const bearerOk = isAuthorized(req);
+    const ticketOk = !bearerOk && consumeSseTicket(ticket, "realtime");
+    if (!bearerOk && !ticketOk) {
+      if (ticket) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+        res.write(`data: ${JSON.stringify({ kind: "ticket-expired" })}\n\n`);
+        return res.end();
+      }
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: "unauthorized" }));
+    }
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+    let cursor = Number(url.searchParams.get("lastEventId")) || 0;
+    const lastIdHeader = req.headers["last-event-id"];
+    if (lastIdHeader && Number(lastIdHeader) > cursor) cursor = Number(lastIdHeader);
+    const write = (event) => {
+      res.write(`id: ${event.seq}\n`);
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+    const { events, gap, latest } = jobs.realtime.replay(cursor);
+    if (gap) res.write(`data: ${JSON.stringify({ kind: "resync", latest })}\n\n`);
+    for (const event of events) write(event);
+    res.write(`data: ${JSON.stringify({ kind: "hello", latest })}\n\n`);
+    const unsubscribe = jobs.realtime.subscribe(write);
+    // data ping (not just a comment) so the client can show last-event age
+    const heartbeat = setInterval(() => {
+      try { res.write(`data: ${JSON.stringify({ kind: "ping", at: Date.now() })}\n\n`); } catch {}
+    }, 15_000);
+    req.on("close", () => { clearInterval(heartbeat); unsubscribe(); });
+    return;
+  }
+
   // SSE ticket: the browser exchanges its bearer token for a short-lived,
   // job-scoped ticket so EventSource never carries the token in a URL.
   if (route === "/api/sse-ticket" && req.method === "POST") {
@@ -1765,7 +1820,7 @@ const server = createServer(async (req, res) => {
         });
       }
       // SSE authenticates inside handleApi (bearer OR short-lived ticket)
-      const isSse = /^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) && req.method === "GET";
+      const isSse = (/^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) || url.pathname === "/api/realtime") && req.method === "GET";
       if (!isSse && !isAuthorized(req)) return sendJson(res, 401, { error: "unauthorized" });
       return await handleApi(req, res, url);
     }
@@ -1775,6 +1830,31 @@ const server = createServer(async (req, res) => {
     sendJson(res, e.status || 500, { error: e.message || "internal error" });
   }
 });
+
+// ZWUI-104: shared-store watcher — a desktop-started turn, rename, or new
+// session changes the recent signature; publish it so open web views
+// refresh the sidebar/transcript live instead of on the 10-30s polls.
+let storeSignature = null;
+const storeWatcher = setInterval(() => {
+  if (!jobs.realtime.subscriberCount) { storeSignature = null; return; }
+  let rows;
+  try {
+    rows = store.recent(ALLOWED_ROOTS, 50);
+  } catch {
+    return; // DB missing/locked: next tick retries, never crash the server
+  }
+  const signature = new Map(rows.map((r) => [r.id, `${r.updatedAt}|${r.title || ""}`]));
+  if (storeSignature) {
+    const changed = [];
+    for (const [id, sig] of signature) if (storeSignature.get(id) !== sig) changed.push(id);
+    for (const id of storeSignature.keys()) if (!signature.has(id)) changed.push(id);
+    if (changed.length) {
+      jobs.realtime.publish("session.updated", { sessionIds: changed });
+    }
+  }
+  storeSignature = signature;
+}, Number(process.env.ZCODE_STORE_WATCH_MS || 2000));
+storeWatcher.unref();
 
 server.listen(PORT, HOST, () => {
   const cli = cliStatus();
