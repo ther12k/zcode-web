@@ -962,7 +962,7 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 /* Rizky 2026-12-19: bigger dialogs, compact chat type */
 .dialog{width:90vw;max-width:90vw;height:90dvh;max-height:90dvh}
 .dialog-wide,.dialog-xl{max-width:90vw}
-.model-popover{width:min(560px,calc(100vw - 24px))!important;max-height:min(80vh,720px)!important}
+.model-popover{width:min(400px,calc(100vw - 24px))!important;max-height:min(70vh,560px)!important}
 .messages-scroll{font-size:12.5px}
 .markdown,.agent-intro,.completion-message p{font-size:12.5px;line-height:1.65}
 .user-message{font-size:12.5px;line-height:1.65}
@@ -1023,7 +1023,7 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .dialog-header h2{font-size:17px;letter-spacing:-.3px}
 .dialog-body{padding:0 22px 20px}
 .dialog-footer{padding:12px 22px}
-.model-popover{width:min(560px,calc(100vw - 24px))!important;max-height:min(80vh,720px)!important}
+.model-popover{width:min(400px,calc(100vw - 24px))!important;max-height:min(70vh,560px)!important}
 .model-default-badge{flex:0 0 auto!important}
 .model-row-meta{flex:0 0 auto}
 .popover .model-provider-group>button>span:not(.mini-badge):not(.model-default-badge):not(.model-row-meta):not(.model-icon){flex:1;min-width:0}
