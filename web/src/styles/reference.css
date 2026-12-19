@@ -1302,3 +1302,6 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 /* model picker rows: icon span must not flex-stretch (huge gap), compact padding */
 .popover .model-provider-group>button{gap:8px;padding:6px 8px;min-height:40px}
 .popover .model-provider-group>button>span.model-icon{flex:none;width:14px}
+
+.queued-prompt-meta{color:#8a938a;font-size:10px;white-space:nowrap}
+.queued-prompt-chip{max-width:min(560px,92%)}

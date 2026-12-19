@@ -815,6 +815,8 @@ async function handleApi(req, res, url) {
       // report its job id so a reloaded browser can adopt the live stream
       // instead of degrading to store polling.
       activeJobId: jobs.activeJobForSession(session.id)?.id ?? null,
+      // ZWUI-101: server-side queued sends (refresh-persistent chips)
+      queue: jobs.queueForSession(session.id),
       // completed-turn working time (the desktop's "Worked for …" figure);
       // the live turn's elapsed time is added client-side
       workedMs,
@@ -1244,6 +1246,14 @@ async function handleApi(req, res, url) {
 
     const mode = config.allowedModes.includes(body.mode) ? body.mode : (config.allowedModes.includes("build") ? "build" : config.allowedModes[0]);
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
+    // ZWUI-101: an explicit model choice that does not resolve is an error,
+    // never a silent fall-back to the session's previous model
+    if (body.model && !modelEntry) {
+      return sendJson(res, 400, {
+        error: `model "${body.model}" is not available on this host — pick a model from /api/models`,
+        code: "BAD_MODEL",
+      });
+    }
     // reasoning level: optional per-send choice, validated against the
     // model's derived levels (builtin rules or the user's variants)
     let reasoningLevel = typeof body.reasoningLevel === "string" ? body.reasoningLevel.trim() : "";
@@ -1293,6 +1303,7 @@ async function handleApi(req, res, url) {
         return sendJson(res, 200, {
           jobId: existing.id, sessionId: existing.sessionId, cwd: existing.cwd,
           mode: existing.mode, model: existing.modelRef || null, replayed: true,
+          status: existing.status, queued: existing.status === "queued",
         });
       }
     } catch (e) {
@@ -1300,7 +1311,7 @@ async function handleApi(req, res, url) {
     }
 
     try {
-      const { job, replayed } = jobs.start({
+      const { job, replayed, queued, position } = jobs.start({
         text,
         sessionId,
         cwd,
@@ -1315,6 +1326,8 @@ async function handleApi(req, res, url) {
       job.modelRef = modelEntry?.ref || null;
       return sendJson(res, replayed ? 200 : 202, {
         jobId: job.id, sessionId: job.sessionId, cwd, mode, model: modelEntry?.ref || null, replayed,
+        // ZWUI-101: confirm queued vs started so senders can show it
+        status: job.status, queued: !!queued, ...(queued ? { position } : {}),
       });
     } catch (e) {
       return sendJson(res, e.status || 500, { error: e.message, code: e.code });
@@ -1332,12 +1345,24 @@ async function handleApi(req, res, url) {
       sessionId: job.sessionId,
       cwd: job.cwd,
       mode: job.mode,
+      model: job.modelRef || null,
+      reasoningLevel: job.reasoningLevel || null,
       createdAt: job.createdAt,
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
       exitCode: job.exitCode,
       error: job.error,
       timedOut: job.timedOut,
+    });
+  }
+
+  // ZWUI-101: queued sends for one session (lightweight chip polling)
+  const queueMatch = route.match(/^\/api\/sessions\/(sess_[A-Za-z0-9_-]+)\/queue$/);
+  if (queueMatch && req.method === "GET") {
+    return sendJson(res, 200, {
+      sessionId: queueMatch[1],
+      activeJobId: jobs.activeJobForSession(queueMatch[1])?.id ?? null,
+      queue: jobs.queueForSession(queueMatch[1]),
     });
   }
 

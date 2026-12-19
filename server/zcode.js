@@ -72,6 +72,11 @@ class Job {
     this.sessionId = opts.sessionId || null; // first event updates it for new chats
     this.text = opts.text;
     this.requestId = opts.requestId || null;
+    // ZWUI-101: the explicit per-send choice, kept on the job so queued
+    // chips + status can show exactly what will run (never silently the
+    // session's previous model)
+    this.modelRef = opts.model || null;
+    this.reasoningLevel = opts.reasoningLevel || null;
     this.lines = [];
     this.subscribers = new Set();
     // ZWUI-007: immutable status state machine
@@ -145,6 +150,10 @@ export class JobManager {
     this.byRequest = new Map();
     // Same-session active concurrency lock: sessionId -> job
     this.bySession = new Map();
+    // ZWUI-101: per-session FIFO of sends accepted while a turn is running.
+    // Server-side (not tab state) so queued messages survive refresh and
+    // are visible to every viewer; dispatched in order on terminal.
+    this.sessionQueues = new Map(); // sessionId -> [{ job, opts }]
     // ZWUI-008: bounded replay buffers per job (SSE v2 Last-Event-ID)
     this.replayMax = Number(process.env.ZCODE_SSE_REPLAY_MAX || 4000);
     // Path 2: cwd -> agent-server host (lazily created — a registry at boot
@@ -167,7 +176,7 @@ export class JobManager {
 
   get activeCount() {
     let n = 0;
-    for (const job of this.jobs.values()) if (!TERMINAL.has(job.status)) n++;
+    for (const job of this.jobs.values()) if (!TERMINAL.has(job.status) && job.status !== "queued") n++;
     return n;
   }
 
@@ -195,6 +204,39 @@ export class JobManager {
     return this.bySession.get(sessionId) ?? null;
   }
 
+  /** ZWUI-101: queued sends for a session, oldest first, for UI chips. */
+  queueForSession(sessionId) {
+    const q = this.sessionQueues.get(sessionId) || [];
+    return q.map((e, i) => ({
+      jobId: e.job.id,
+      status: e.job.status,
+      position: i + 1,
+      text: String(e.job.text || "").slice(0, 200),
+      model: e.job.modelRef,
+      mode: e.job.mode,
+      reasoningLevel: e.job.reasoningLevel,
+      createdAt: e.job.createdAt,
+    }));
+  }
+
+  /** Dispatch the next queued send for a session whose active job ended. */
+  dispatchNext(sessionId) {
+    if (!sessionId) return;
+    const q = this.sessionQueues.get(sessionId);
+    if (!q || !q.length) return;
+    const active = this.bySession.get(sessionId);
+    if (active && !TERMINAL.has(active.status)) return;
+    const next = q.shift();
+    if (!q.length) this.sessionQueues.delete(sessionId);
+    try {
+      this.launch(next.job, next.opts);
+    } catch (e) {
+      next.job.error = e?.message || String(e);
+      next.job.setStatus("failed");
+      this.dispatchNext(sessionId);
+    }
+  }
+
   findByIdempotencyKey(requestId, payload) {
     if (!requestId) return null;
     const entry = this.byRequest.get(requestId);
@@ -211,7 +253,7 @@ export class JobManager {
     return entry.job;
   }
 
-  start({ text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId }) {
+  start({ text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession }) {
     // idempotent resubmission returns the original job (or rejects on conflict)
     const fp = requestId ? requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments }) : null;
     if (requestId) {
@@ -232,22 +274,32 @@ export class JobManager {
     if (!config.allowedModes.includes(mode)) {
       throw Object.assign(new Error(`Mode "${mode}" not allowed`), { status: 400 });
     }
+    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel });
+    if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
+    this.jobs.set(job.id, job);
+    // ZWUI-101: a send while this session's turn is running is ACCEPTED
+    // into the server-side FIFO (visible + refresh-persistent), not a 409
+    // the sender cannot see. It launches when the active job terminates.
     if (sessionId) {
       const activeSessionJob = this.bySession.get(sessionId);
       if (activeSessionJob && !TERMINAL.has(activeSessionJob.status)) {
-        const err = new Error(`Session ${sessionId} is busy with an active run`);
-        err.status = 409;
-        err.code = "SESSION_BUSY";
-        err.jobId = activeSessionJob.id;
-        throw err;
+        const q = this.sessionQueues.get(sessionId) || [];
+        q.push({ job, opts: { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession } });
+        this.sessionQueues.set(sessionId, q);
+        return { job, replayed: false, queued: true, position: q.length };
       }
     }
     if (this.activeCount >= config.maxJobs) {
+      this.jobs.delete(job.id);
+      if (requestId) this.byRequest.delete(requestId);
       throw Object.assign(new Error("Too many running jobs, try again shortly"), { status: 429 });
     }
+    if (sessionId) this.bySession.set(sessionId, job);
+    return this.launch(job, { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession });
+  }
 
-    const job = new Job({ text, sessionId, cwd, mode, requestId });
-    if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
+  /** Launch an accepted job now (immediate send or dequeued FIFO entry). */
+  launch(job, { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, confirmNewSession }) {
     if (sessionId) this.bySession.set(sessionId, job);
 
     // Path 2: long-lived agent-server engine with native cancellation.
@@ -402,6 +454,7 @@ export class JobManager {
       // eviction policy must preserve reconciliation, not silently restore
       // false busy states.
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
+      this.dispatchNext(job.sessionId);
     };
 
     const timer = setTimeout(() => {
@@ -470,6 +523,7 @@ export class JobManager {
         ...(job.resultType ? { resultType: job.resultType } : {}),
       });
       settled = true;
+      this.dispatchNext(job.sessionId);
       clearTimeout(timeoutTimer);
       host?.listeners?.delete(listener);
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
@@ -865,6 +919,14 @@ export class JobManager {
   cancel(jobId) {
     const job = this.jobs.get(jobId);
     if (!job || TERMINAL.has(job.status)) return false;
+    if (job.status === "queued") {
+      const q = this.sessionQueues.get(job.sessionId) || [];
+      const i = q.findIndex((e) => e.job.id === job.id);
+      if (i >= 0) q.splice(i, 1);
+      if (!q.length) this.sessionQueues.delete(job.sessionId);
+      job.setStatus("cancelled");
+      return true;
+    }
     if (job.status === "stopping") return true;
     job.cancelRequested = true;
     job.setStatus("stopping");

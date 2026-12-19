@@ -192,10 +192,23 @@ export type SessionDetail = {
   runStartedAt?: number | null;
   /** server-side active job id (ZWUI-075) for in-flight reattachment */
   activeJobId?: string | null;
+  /** ZWUI-101: server-side queued sends, oldest first (refresh-persistent) */
+  queue?: QueuedSend[];
   /** completed-turn working time (turn_usage sum) — desktop's "Worked for" */
   workedMs?: number | null;
   /** the agent's todo checklist (todo table) — the desktop's Progress list */
   todos?: TodoItem[] | null;
+};
+
+export type QueuedSend = {
+  jobId: string;
+  status: string;
+  position: number;
+  text: string;
+  model: string | null;
+  mode: string;
+  reasoningLevel: string | null;
+  createdAt: number;
 };
 
 export type JobStatus = {
@@ -219,6 +232,10 @@ export type ChatAccepted = {
   mode: string;
   model: string | null;
   replayed?: boolean;
+  /** ZWUI-101: queued vs started confirmation */
+  status?: string;
+  queued?: boolean;
+  position?: number;
 };
 
 /** One answer choice of a held permission request (wire options carry a
@@ -386,6 +403,14 @@ export class ApiClient {
   }
   job(jobId: string) {
     return this.request<JobStatus>(`/api/jobs/${jobId}`);
+  }
+  sessionQueue(id: string) {
+    return this.request<{ sessionId: string; activeJobId: string | null; queue: QueuedSend[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/queue`,
+    );
+  }
+  cancelJob(jobId: string) {
+    return this.request<{ canceled: boolean }>(`/api/jobs/${jobId}/cancel`, { method: "POST", body: "{}" });
   }
   compactSession(sessionId: string, instructions?: string) {
     return this.request<{ engine: "agent" | "prompt"; state?: string; response?: string; jobId?: string }>(

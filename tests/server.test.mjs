@@ -1047,21 +1047,39 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     assert.equal(j2.code, "IDEMPOTENCY_CONFLICT");
   });
 
-  it("guards same-session concurrency with 409 SESSION_BUSY", async () => {
-    // Start a slow run on a dedicated session ID
+  it("ZWUI-101: send while busy queues server-side, visible + dispatched in order", async () => {
     const r1 = await chat({ text: "slowfirst run 1", sessionId: "sess_busy_test" });
     assert.equal(r1.status, 202);
-    const { jobId } = await r1.json();
-
-    // Concurrently try to start a second run on the same session
+    const j1 = await r1.json();
+    assert.equal(j1.queued, false);
     const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test" });
-    assert.equal(r2.status, 409);
+    assert.equal(r2.status, 202);
     const j2 = await r2.json();
-    assert.equal(j2.code, "SESSION_BUSY");
-
-    // Clean up active run
-    await fetch(`${BASE}/api/jobs/${jobId}/cancel`, { method: "POST", headers: auth });
-    await new Promise((res) => setTimeout(res, 200));
+    assert.equal(j2.queued, true);
+    assert.equal(j2.position, 1);
+    assert.equal(j2.status, "queued");
+    const rq = await fetch(`${BASE}/api/sessions/sess_busy_test/queue`, { headers: auth });
+    const jq = await rq.json();
+    assert.equal(jq.queue.length, 1);
+    assert.equal(jq.queue[0].jobId, j2.jobId);
+    assert.match(jq.queue[0].text, /run 2 while busy/);
+    const rs = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
+    assert.equal((await rs.json()).status, "queued");
+    const rBad = await chat({ text: "x", sessionId: "sess_busy_test", model: "nope/not-a-model" });
+    assert.equal(rBad.status, 400);
+    assert.equal((await rBad.json()).code, "BAD_MODEL");
+    await fetch(`${BASE}/api/jobs/${j1.jobId}/cancel`, { method: "POST", headers: auth });
+    let st = "";
+    for (let i = 0; i < 30; i++) {
+      const s2 = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
+      st = (await s2.json()).status;
+      if (st !== "queued") break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.notEqual(st, "queued", "queued send dispatched after active ended");
+    const rq2 = await fetch(`${BASE}/api/sessions/sess_busy_test/queue`, { headers: auth });
+    assert.equal((await rq2.json()).queue.length, 0);
+    await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
   });
 
   it("job cancellation transitions to stopping then process close finalizes cancelled and done event", async () => {

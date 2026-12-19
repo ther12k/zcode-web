@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, Globe, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit, Braces, Bot, Swords} from "lucide-react";
 import { ZLogo, IconButton, Markdown, CheckMark, useDialogA11y, overlayOpen, relativeTime, formatBytes } from "../ui";
 import { randomUUID } from "../lib/uuid";
-import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
+import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type QueuedSend, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
 import { PermissionCard } from "./PermissionCard";
 import { UserInputCard } from "./UserInputCard";
 import { isTerminal } from "../state/run";
@@ -153,6 +153,9 @@ export function ChatPanel({
   // current turn owns the session. They are immutable snapshots, so edits to
   // the next draft cannot mutate work that will be sent later.
   const [queuedSubmissions, setQueuedSubmissions] = useState<Array<Submission & { queuedAt?: number }>>([]);
+  // ZWUI-101: sends queued SERVER-side (other tab/writer, or this tab after
+  // refresh) — chips come from the server, so they survive reload
+  const [serverQueue, setServerQueue] = useState<QueuedSend[]>([]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -225,7 +228,7 @@ export function ChatPanel({
     setHistory({ turns: d.transcript, total: d.total, hasMore: d.hasMore });
     setSessionTokensTotal(d.tokensTotal ?? null);
     setContextTokens(d.contextTokens ?? null);
-    setExternalActive(!!d.runActive);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     setWorkedMs(d.workedMs ?? 0);
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
@@ -251,7 +254,7 @@ export function ChatPanel({
       if (!changed && cur.total === d.total && cur.hasMore === d.hasMore) return cur;
       return { turns: merged, total: d.total, hasMore: d.hasMore };
     });
-    setExternalActive(!!d.runActive);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     if (d.workedMs != null) setWorkedMs(d.workedMs);
     if (d.tokensTotal != null) setSessionTokensTotal(d.tokensTotal);
@@ -348,6 +351,15 @@ export function ChatPanel({
     timer = setTimeout(tick, externalActiveRef.current ? 500 : 10_000);
     return () => { alive = false; if (timer) clearTimeout(timer); };
   }, [sessionId, run.phase, client, mergeSessionPage]);
+
+  useEffect(() => {
+    if (!sessionId) { setServerQueue([]); return; }
+    let alive = true;
+    const tick = () => { void client.sessionQueue(sessionId).then((d) => { if (alive) setServerQueue(d.queue ?? []); }).catch(() => {}); };
+    tick();
+    const t = setInterval(tick, 4000);
+    return () => { alive = false; clearInterval(t); };
+  }, [sessionId, client]);
 
   useEffect(() => {
     if (lastKey.current !== draftKey) { setInput(loadDraft(draftKey)); setAttachments([]); setMenu(null); draftRevRef.current = 0; lastKey.current = draftKey; }
@@ -1835,6 +1847,25 @@ export function ChatPanel({
           </div>
         )}
         <div className={`composer ${busy ? "composer-working" : ""}`}>
+          {serverQueue.length > 0 && (
+            <div className="queued-prompts" aria-live="polite">
+              <span className="queued-prompts-label">
+                <Clock3 size={12} />
+                {serverQueue.length} queued on server — sends after the current turn
+              </span>
+              <div className="queued-prompts-list">
+                {serverQueue.map((q) => (
+                  <span className="queued-prompt-chip" key={q.jobId} title={q.text}>
+                    <Clock3 size={11} />#{q.position}
+                    <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
+                    <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                    <button type="button" className="queued-item-remove" aria-label={`Cancel queued send: ${q.text.slice(0, 20)}`}
+                      onClick={() => { void client.cancelJob(q.jobId).then(() => setServerQueue((all) => all.filter((x) => x.jobId !== q.jobId))).catch(() => {}); }}>✕</button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {queuedSubmissions.length > 0 && (
             <div className="queued-prompts" aria-live="polite">
               <span className="queued-prompts-label">
