@@ -1334,3 +1334,30 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .token-feed-error{color:#e5cdae;word-break:break-word}
 .token-feed-text,.token-feed-raw{margin:7px 0 0;padding:8px;border:1px solid #343733;border-radius:6px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;font-size:11.5px;color:#b6bcb4}
 @media(max-width:560px){.token-feed-meta{display:none}.token-feed-detail{padding-left:11px}.token-feed-kind{min-width:58px}.token-feed-search{min-width:90px}}
+
+/* ZWUI-103 mobile backlog */
+.subagent-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 27px 0;font-size:11px;color:#9aa297}
+.subagent-strip-label{display:inline-flex;align-items:center;gap:4px;text-transform:uppercase;letter-spacing:.6px;font-size:10px}
+.subagent-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #3d413c;border-radius:999px;padding:2px 8px;max-width:100%}
+.subagent-chip.is-running{border-color:#53624c;color:#c4d6b6;background:#262d24}
+.subagent-chip.is-done{opacity:.65}
+.subagent-chip-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.subagent-chip-status{font-size:10px;opacity:.8}
+.send-button{position:relative}
+.send-queue-badge{position:absolute;top:-6px;right:-6px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:#e8b34b;color:#2d2f2c;font-size:10px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+@media(pointer:coarse){
+  /* fork/copy + user-turn actions: no hover on touch, keep reachable */
+  .message-footer-actions,.message-byline .user-turn-actions .icon-button{opacity:1}
+  /* pin/archive only after long-press (.actions-open) on touch */
+  .task-row .task-row-actions .task-pin,.task-row .task-row-actions .task-archive{display:none}
+  .task-row.actions-open .task-row-actions .task-pin,.task-row.actions-open .task-row-actions .task-archive{display:flex}
+  .subagent-strip{padding:6px 13px 0}
+}
+@media(max-width:560px){
+  /* picker/modal stay inside the mobile viewport and scroll (item 4) */
+  .model-popover{position:fixed!important;left:12px!important;right:12px!important;bottom:118px!important;top:auto!important;width:auto!important;max-height:min(65dvh,520px)!important;display:flex;flex-direction:column;z-index:120}
+  .model-picker-results{overflow-y:auto;min-height:0;overscroll-behavior:contain}
+  .popover{max-width:calc(100vw - 24px);max-height:calc(100dvh - 120px);overflow-y:auto;overscroll-behavior:contain}
+  .dialog{max-height:calc(100dvh - 26px)}
+  .dialog-body{overflow-y:auto;min-height:0;overscroll-behavior:contain}
+}

@@ -156,6 +156,9 @@ export function ChatPanel({
   // ZWUI-101: sends queued SERVER-side (other tab/writer, or this tab after
   // refresh) — chips come from the server, so they survive reload
   const [serverQueue, setServerQueue] = useState<QueuedSend[]>([]);
+  // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
+  // right rail) — running vs finished chips, polled while visible
+  const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -362,6 +365,15 @@ export function ChatPanel({
   }, [sessionId, client]);
 
   useEffect(() => {
+    if (!sessionId) { setSubagents([]); return; }
+    let alive = true;
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagents(d.session.subagents || []); }).catch(() => {}); };
+    tick();
+    const t = setInterval(tick, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [sessionId, client]);
+
+  useEffect(() => {
     if (lastKey.current !== draftKey) { setInput(loadDraft(draftKey)); setAttachments([]); setMenu(null); draftRevRef.current = 0; lastKey.current = draftKey; }
   }, [draftKey]);
   // injected drafts (skills launcher) land in the composer, keeping what's
@@ -559,12 +571,29 @@ export function ChatPanel({
 
   async function copyText(id: string, text: string) {
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("no async clipboard");
       await navigator.clipboard.writeText(text);
-      setCopied(id);
-      setTimeout(() => setCopied(null), 1800);
     } catch {
-      onNotify("Clipboard is unavailable in this browser.", "error");
+      // ZWUI-103: plain-HTTP access (phone via tailnet IP) has no async
+      // clipboard — legacy execCommand copy still works there. HTTPS
+      // (Tailscale Serve) keeps the modern path above.
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+      if (!ok) {
+        onNotify("Clipboard is unavailable in this browser.", "error");
+        return;
+      }
     }
+    setCopied(id);
+    setTimeout(() => setCopied(null), 1800);
   }
 
   // Session fork (agent engine): copy this session's history up to and
@@ -1799,6 +1828,21 @@ export function ChatPanel({
         />
       </Suspense>
 
+      {subagents.length > 0 && (
+        <div className="subagent-strip" aria-label="Sub agents" aria-live="polite">
+          <span className="subagent-strip-label"><Bot size={12} />Agents</span>
+          {subagents.map((a) => {
+            const running = a.status === "running" || a.status === "in_progress";
+            return (
+              <span key={a.id} className={`subagent-chip ${running ? "is-running" : "is-done"}`} title={`${a.status}${a.model ? ` · ${a.model}` : ""}`}>
+                {running ? <LoaderCircle size={11} className="spin" /> : <Check size={11} />}
+                <span className="subagent-chip-label">{a.label || a.title || a.agentType || a.id}</span>
+                <span className="subagent-chip-status">{running ? "working" : a.status}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
       <div className="composer-zone">
         {localBusy && run.transportLost && (
           <div className="stream-status-banner" role="status">
@@ -2113,6 +2157,11 @@ export function ChatPanel({
                   : busy && !run.jobId
                     ? <LoaderCircle size={16} className="spin" />
                     : <ArrowUp size={17} strokeWidth={2.2} />}
+                {(serverQueue.length + queuedSubmissions.length) > 0 && (
+                  <span className="send-queue-badge" aria-label={`${serverQueue.length + queuedSubmissions.length} queued`}>
+                    {serverQueue.length + queuedSubmissions.length}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -2128,6 +2177,7 @@ export function ChatPanel({
         type="file"
         multiple
         aria-label="Attach files"
+        accept="image/*,.pdf,.txt,.md,.json,.csv,.log"
         className="visually-hidden"
         onChange={async (e) => {
           if (e.target.files?.length) await attachFiles(e.target.files);

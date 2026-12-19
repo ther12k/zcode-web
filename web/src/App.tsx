@@ -232,6 +232,8 @@ export function App() {
     toastTimer.current = setTimeout(() => setToast(null), type === "error" || action ? 8000 : 3500);
   }, []);
   // archive/hide is destructive-feeling: always offer Undo (Rizky 2026-12-19)
+  // ZWUI-103: archive asks first (mobile long-press flow) — Undo stays
+  const [pendingArchive, setPendingArchive] = useState<{ id: string; label: string } | null>(null);
   const hideWithUndo = useCallback((id: string, label: string) => {
     updatePrefs({ hiddenSessions: [...new Set([...prefs.hiddenSessions, id])] });
     notify(`Archived “${label}” on this device.`, "success", {
@@ -763,7 +765,7 @@ export function App() {
                     prefs={prefs}
                     onSelect={() => selectSession(s.id, s.directory)}
                     onPin={(pin) => updatePrefs({ pinnedSessions: pin ? [...prefs.pinnedSessions, s.id] : prefs.pinnedSessions.filter((x) => x !== s.id) })}
-                    onHide={() => hideWithUndo(s.id, prefs.displayAliases[s.id] || s.title || s.id)}
+                    onHide={() => setPendingArchive({ id: s.id, label: prefs.displayAliases[s.id] || s.title || s.id })}
                   />
                 ))}
               {!recent.length && <p className="no-tasks">No sessions yet.</p>}
@@ -956,6 +958,17 @@ export function App() {
         </div>
       </footer>
 
+      {pendingArchive && (
+        <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setPendingArchive(null); }}>
+          <div className="dialog" role="dialog" aria-modal="true" aria-label="Archive session">
+            <header className="dialog-header"><div><h2>Archive this session?</h2><p>“{pendingArchive.label}” will be hidden on this device. You can undo right after.</p></div></header>
+            <footer className="dialog-footer">
+              <button className="secondary-button" onClick={() => setPendingArchive(null)}>Cancel</button>
+              <button className="primary-button" onClick={() => { hideWithUndo(pendingArchive.id, pendingArchive.label); setPendingArchive(null); }}>Archive</button>
+            </footer>
+          </div>
+        </div>
+      )}
       {modal === "search" && (
         <SearchDialog
           onClose={() => setModal(null)}
@@ -1260,9 +1273,27 @@ function SessionRow({ row, active, working, prefs, onSelect, onPin, onHide }: {
   onHide: () => void;
 }) {
   const pinned = prefs.pinnedSessions.includes(row.id);
+  // ZWUI-103: touch long-press reveals pin/archive (hover does not exist
+  // on phones); the press must not also select the session on release
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressed = useRef(false);
+  const startPress = () => {
+    longPressed.current = false;
+    if (pressTimer.current) clearTimeout(pressTimer.current);
+    pressTimer.current = setTimeout(() => { longPressed.current = true; setActionsOpen(true); }, 500);
+  };
+  const endPress = () => { if (pressTimer.current) clearTimeout(pressTimer.current); };
   return (
-    <div className={`task-row ${active ? "active" : ""} ${pinned ? "is-pinned" : ""} ${working ? "is-working" : ""}`}>
-      <button className="task-link" onClick={onSelect} title={`${row.title}${row.directory ? ` — ${row.directory}` : ""}`}>
+    <div
+      className={`task-row ${active ? "active" : ""} ${pinned ? "is-pinned" : ""} ${working ? "is-working" : ""} ${actionsOpen ? "actions-open" : ""}`}
+      onPointerDown={(e) => { if (e.pointerType === "touch") startPress(); }}
+      onPointerUp={endPress}
+      onPointerLeave={endPress}
+      onPointerCancel={endPress}
+      onContextMenu={(e) => { if (longPressed.current) e.preventDefault(); }}
+    >
+      <button className="task-link" onClick={() => { if (longPressed.current) { longPressed.current = false; return; } onSelect(); }} title={`${row.title}${row.directory ? ` — ${row.directory}` : ""}`}>
         <span className={`task-dot ${active ? "current" : ""} ${working ? "working" : ""}`} />
         {/* desktop row shape: two lines — title line 1, project + time
            line 2 (grid placement in reference.css; full directory rides
