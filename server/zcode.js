@@ -720,7 +720,7 @@ export class JobManager {
   /** Answer a held AskUserQuestion escalation from the web UI (agent
    *  engine). accept carries answers keyed by question text; the host
    *  forwards them as the wire content the CLI feeds back into the tool. */
-  async resolveUserInput({ sessionId, requestId, action, answers }) {
+  async resolveUserInput({ sessionId, requestId, action, answers, cwd }) {
     if (!this.agentHosts) {
       throw Object.assign(new Error("user input UI requires the agent engine"), { status: 501, code: "ENGINE_UNSUPPORTED" });
     }
@@ -735,15 +735,40 @@ export class JobManager {
     for (const host of this.agentHosts.hosts.values()) {
       if (!candidates.includes(host)) candidates.push(host);
     }
-    for (const host of candidates) {
-      if (!host.pendingUserInputs?.has(id)) continue;
-      const resolved = host.resolveUserInput(id, act, answers);
-      if (!resolved) {
-        throw Object.assign(new Error("an accepted answer needs at least one non-empty answer"), { status: 400, code: "BAD_USER_INPUT" });
+    const tryHosts = () => {
+      for (const host of candidates) {
+        if (!host.pendingUserInputs?.has(id)) continue;
+        const resolved = host.resolveUserInput(id, act, answers);
+        if (!resolved) {
+          throw Object.assign(new Error("an accepted answer needs at least one non-empty answer"), { status: 400, code: "BAD_USER_INPUT" });
+        }
+        return resolved;
       }
-      return resolved;
+      return null;
+    };
+    const direct = tryHosts();
+    if (direct) return direct;
+    // The question may be held by the desktop app's agent-server, not one
+    // of ours. Resuming + subscribing the session on our host gives the CLI
+    // a chance to replay/recover the held interaction to us; if it does,
+    // answer it here. If not, the desktop still owns it — say so plainly.
+    if (cwd) {
+      try {
+        const host = await this.agentHosts.acquire(cwd);
+        if (!candidates.includes(host)) candidates.push(host);
+        await host.ensureSession({ resumeId: sessionId, strict: true });
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const recovered = tryHosts();
+          if (recovered) return recovered;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      } catch (e) {
+        if (e?.code === "BAD_USER_INPUT") throw e;
+        // recovery is best-effort; fall through to the honest 404 below
+      }
     }
-    throw Object.assign(new Error(`no pending user input request ${id}`), { status: 404, code: "USER_INPUT_NOT_FOUND" });
+    throw Object.assign(new Error("This question is waiting in the ZCode desktop app — answer it there, or keep this page open and it will update once answered."), { status: 404, code: "USER_INPUT_NOT_FOUND" });
   }
 
   /** Read-only dynamic-workflow faces (agent engine only): runs list,

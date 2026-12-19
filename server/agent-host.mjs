@@ -545,15 +545,34 @@ export class AgentHost {
     const dwf = process.env.ZCODE_AGENT_DWF === "0" ? {} : { dynamicWorkflowEnabled: true };
     let sessionId;
     if (resumeId) {
-      try {
-        const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf });
-        this.sessions.set(resumeId, { mode });
-        captureLevels(r, resumeId);
-        sessionId = resumeId;
-      } catch (e) {
-        if (strict) throw e;
-        // unknown/expired session id → fall through to a fresh create
-        this.log(`agent-host: resume ${resumeId} failed (${e.message}); creating fresh session`);
+      // A follow-up must NEVER silently land in a fresh session: resume
+      // timeouts (observed live 2026-12-19, sess_07b536c7) used to fall
+      // through to session/create, so the message appeared lost / in a new
+      // chat. Retry once with a long timeout; only an explicit
+      // unknown/not-found verdict may fall through to a fresh create.
+      let lastErr = null;
+      for (const timeoutMs of [30_000, 90_000]) {
+        try {
+          const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf }, timeoutMs);
+          this.sessions.set(resumeId, { mode });
+          captureLevels(r, resumeId);
+          sessionId = resumeId;
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          this.log(`agent-host: resume ${resumeId} attempt failed (${e.message})`);
+        }
+      }
+      if (!sessionId) {
+        const unknown = /not.?found|unknown session|no such session|expired/i.test(lastErr?.message || "");
+        if (strict || !unknown) {
+          throw Object.assign(
+            new Error(`Could not resume session ${resumeId}: ${lastErr?.message || "unknown error"}. Your message was NOT sent to a new session — retry sending.`),
+            { code: "RESUME_FAILED" },
+          );
+        }
+        this.log(`agent-host: resume ${resumeId} unknown session; creating fresh session`);
       }
     }
     if (!sessionId) {

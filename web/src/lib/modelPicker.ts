@@ -28,6 +28,9 @@ export function modelLabel(model: ModelInfo): string {
 // providers by UUID. Those ids add noise, not context, in the picker's
 // secondary lines — elide them to their readable tail.
 export function compactProviderId(provider: string): string {
+  // Generic config ids ("new-provider", "new-provider-4") are noise; the
+  // human providerName next to it already says e.g. "9router".
+  if (/^new-provider(-\d+)?$/.test(provider)) return "";
   if (provider.length <= 14) return provider;
   return provider.slice(0, 6) + "…";
 }
@@ -37,6 +40,7 @@ export function compactModelRef(ref: string): string {
   const slash = ref.indexOf("/");
   if (slash < 0) return ref;
   const provider = ref.slice(0, slash);
+  if (/^new-provider(-\d+)?$/.test(provider)) return ref.slice(slash + 1);
   if (provider.length > 14) return "…/" + ref.slice(slash + 1);
   return ref;
 }

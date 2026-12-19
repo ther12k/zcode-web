@@ -50,6 +50,8 @@ describe("model picker helpers", () => {
     expect(compactModelRef("5457e588-8c0d-46ec-bcfa-b69da860f30b/ae/claude-fable-5")).toBe("…/ae/claude-fable-5");
     expect(compactModelRef("no-slash-ref")).toBe("no-slash-ref");
     expect(compactProviderId("zai-apikey")).toBe("zai-apikey");
+    expect(compactProviderId("new-provider-4")).toBe("");
+    expect(compactModelRef("new-provider-4/gpt-6-luna")).toBe("gpt-6-luna");
     expect(compactProviderId("5457e588-8c0d-46ec-bcfa-b69da860f30b")).toBe("5457e5…");
   });
 });

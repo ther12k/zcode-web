@@ -131,13 +131,23 @@ export type SessionInfo = {
   taskType?: string;
   createdAt: number;
   updatedAt: number;
+  subagents?: { id: string; label?: string; agentType?: string; model?: string; status: string; phase?: string; title?: string }[];
+  lastModel?: { providerId: string; modelId: string; variant?: string; mode?: string } | null;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
 };
 
 /** One row of the agent's todo checklist (the desktop's Progress list). */
 export type TodoItem = { content: string; status: string; priority: string };
 
-export type ToolCard = { name: string; status: string; detail: string };
+export type ToolCard = {
+  name: string;
+  status: string;
+  detail: string;
+  /** AskUserQuestion only: structured questions persisted with the tool part */
+  callId?: string;
+  interactionId?: string;
+  questions?: UserInputQuestion[];
+};
 export type FileCard = { mime: string; url: string; size: number | null; storageKind: string };
 // Desktop timeline separators interleaved with turns (model switches,
 // context compactions, session forks, goal-verification marks).
@@ -164,6 +174,7 @@ export type TranscriptTurn = {
 };
 
 export type SessionDetail = {
+  sessionLastModel?: unknown;
   session: SessionInfo;
   transcript: TranscriptTurn[];
   total: number;

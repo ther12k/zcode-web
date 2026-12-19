@@ -377,6 +377,11 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
   }
   const variants = legacyModelCfg?.reasoning?.variants;
   if (Array.isArray(variants) && variants.length) levels = variants.map(String);
+  // Desktop parity (Rizky 2026-12-19): GPT/Gemini/Grok expose effort levels,
+  // not just disabled/enabled.
+  if ((!levels || levels.join() === "disabled,enabled") && /(gpt|gemini|grok|o[0-9])/i.test(modelId)) {
+    levels = ["low", "medium", "high", "xhigh", "max"];
+  }
   return levels && levels.length ? levels : null;
 }
 
@@ -405,7 +410,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels[0] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["max", "high", "enabled"].includes(l)) || levels[levels.length - 1] } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),
@@ -738,6 +743,8 @@ async function handleApi(req, res, url) {
           return sendJson(res, 403, { error: "session outside allowed roots" });
         }
         session.goal = store.goal(session.id);
+        session.lastModel = store.lastModel(session.id);
+        session.subagents = store.subagents(session.id);
         const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 5, 1), 400);
         const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
         page = store.transcript(session.id, { limit, offset });
@@ -1090,7 +1097,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 404, { error: "session not found (or outside allowed roots)" });
     }
     try {
-      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers });
+      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers, cwd });
       return sendJson(res, 200, { ok: true, action: result.action });
     } catch (e) {
       return sendJson(res, e.status || 500, { error: e.message, code: e.code });
@@ -1193,7 +1200,7 @@ async function handleApi(req, res, url) {
       }
     }
 
-    const mode = config.allowedModes.includes(body.mode) ? body.mode : "plan";
+    const mode = config.allowedModes.includes(body.mode) ? body.mode : (config.allowedModes.includes("build") ? "build" : config.allowedModes[0]);
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
     // reasoning level: optional per-send choice, validated against the
     // model's derived levels (builtin rules or the user's variants)
