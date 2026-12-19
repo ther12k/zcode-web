@@ -1264,3 +1264,6 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .bubble-time{font-size:11px;color:#737d70;font-variant-numeric:tabular-nums;white-space:nowrap}
 .message-byline .bubble-time,.agent-byline .bubble-time{margin-left:2px}
 .queued-prompt-chip .bubble-time{color:#8a938a}
+
+/* model-family icon badge */
+.model-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:7px;flex:none}
