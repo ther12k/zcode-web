@@ -30,6 +30,23 @@ export type Health = {
   ui?: { requested: string; serving: "modern" | "legacy"; buildPresent: boolean; warning: string | null };
 };
 
+/** ZWUI-105: one per-project interactive shell (user PTY, not agent evidence). */
+export type ProjectShellInfo = {
+  id: string;
+  cwd: string;
+  title: string;
+  shell: string;
+  status: "running" | "exited";
+  pid: number | null;
+  cols: number;
+  rows: number;
+  createdAt: number;
+  lastActivityAt: number;
+  exitCode: number | null;
+  exitReason: string | null;
+};
+export type ShellCapability = { available: boolean; idleMs: number; maxPerProject: number };
+
 export type AppConfig = {
   authRequired: boolean;
   workspaceRoot: string;
@@ -41,6 +58,8 @@ export type AppConfig = {
   /** composer attachment preflight limits (enforced server-side) */
   maxUploadBytes: number;
   maxAttachments: number;
+  /** ZWUI-105: project shell availability on this server */
+  shell?: ShellCapability;
 };
 
 /** Dynamic-workflow run of a session (journal-backed summary). */
@@ -499,6 +518,44 @@ export class ApiClient {
     return this.request<{ comments: GitHubComment[]; page: number; hasMore: boolean }>(
       `/api/github/issues/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${number}/comments?page=${page}`
     );
+  }
+  // ZWUI-105: per-project shell (PTY). Output streams over SSE with a
+  // single-use ticket + scrollback replay; input/resize are plain POSTs.
+  shells(cwd: string) {
+    return this.request<{ cwd: string; shells: ProjectShellInfo[]; capability: ShellCapability }>(
+      `/api/shells?cwd=${encodeURIComponent(cwd)}`,
+    );
+  }
+  createShell(cwd: string, cols?: number, rows?: number) {
+    return this.request<{ shell: ProjectShellInfo }>("/api/shells", {
+      method: "POST",
+      body: JSON.stringify({ cwd, cols, rows }),
+    });
+  }
+  shellInput(id: string, data: string) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    });
+  }
+  shellResize(id: string, cols: number, rows: number) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    });
+  }
+  restartShell(id: string) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/restart`, { method: "POST", body: "{}" });
+  }
+  killShell(id: string) {
+    return this.request<{ id: string; killed: boolean }>(`/api/shells/${id}`, { method: "DELETE" });
+  }
+  async shellTicket(shellId: string): Promise<string> {
+    const r = await this.request<{ ticket: string }>("/api/shell-ticket", {
+      method: "POST",
+      body: JSON.stringify({ shellId }),
+    });
+    return r.ticket;
   }
   uploadUrl(name: string) {
     return `/api/uploads/${encodeURIComponent(name)}`;

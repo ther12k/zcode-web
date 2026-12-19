@@ -17,6 +17,7 @@ import { resolveBuiltinProviderPath } from "./agent-host.mjs";
 import { ContentSearchIndex, renameSession } from "./sessions.js";
 import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
+import { ShellManager, shellCapability } from "./shell.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -39,6 +40,8 @@ const ALLOWED_ROOTS = [
 ];
 
 const jobs = new JobManager();
+// ZWUI-105: per-project interactive shells (user PTY, not agent evidence)
+const shells = new ShellManager({ auditDir: join(config.zcodeHome, "web") });
 const store = new SessionStore(cliStatus().dbPath);
 // prompt attachments per message — enforced here and advertised to the
 // composer so over-limit files are rejected at pick time, not at send
@@ -205,6 +208,24 @@ function safeCwd(input) {
     return rel;
   }
   throw Object.assign(new Error("cwd must be inside an allowed root: " + ALLOWED_ROOTS.join(", ")), { status: 400 });
+}
+
+
+// ZWUI-105: shell cwd is stricter than chat cwd — an absolute, existing
+// directory inside an allowed root (realpath-checked). The chat safeCwd
+// relative-name fallback must never reinterpret "/etc" as a project name
+// for a real shell.
+function safeShellCwd(input) {
+  const raw = String(input || "").trim();
+  if (!raw.startsWith("/")) throw Object.assign(new Error("cwd must be an absolute project path"), { status: 400 });
+  const dir = resolve(raw);
+  if (!insideAllowedRoots(realpathOf(dir))) {
+    throw Object.assign(new Error("cwd must be inside an allowed root: " + ALLOWED_ROOTS.join(", ")), { status: 400 });
+  }
+  let st;
+  try { st = statSync(dir); } catch { throw Object.assign(new Error("cwd does not exist"), { status: 400 }); }
+  if (!st.isDirectory()) throw Object.assign(new Error("cwd is not a directory"), { status: 400 });
+  return dir;
 }
 
 const MIME = {
@@ -673,6 +694,8 @@ async function handleApi(req, res, url) {
       // at pick time instead of after a full base64 round trip
       maxUploadBytes: config.maxUploadBytes,
       maxAttachments: MAX_ATTACHMENTS,
+      // ZWUI-105: project shell capability (python3 PTY helper on server)
+      shell: shellCapability(),
     });
   }
 
@@ -1665,6 +1688,95 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, queue });
   }
 
+
+  // ZWUI-105 (#63): per-project interactive shell. Auth is the global
+  // bearer gate (SSE stream additionally accepts a single-use ticket);
+  // cwd is confined to allowed roots via safeCwd, exactly like chat.
+  if (route === "/api/shells" && req.method === "GET") {
+    let dir;
+    try { dir = safeShellCwd(url.searchParams.get("cwd")); }
+    catch { return sendJson(res, 400, { error: "cwd outside workspace root" }); }
+    return sendJson(res, 200, { cwd: dir, shells: shells.list(dir), capability: shellCapability() });
+  }
+  if (route === "/api/shells" && req.method === "POST") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    let dir;
+    try { dir = safeShellCwd(body.cwd); }
+    catch { return sendJson(res, 400, { error: "cwd outside workspace root" }); }
+    try {
+      return sendJson(res, 201, { shell: shells.create(dir, { cols: body.cols, rows: body.rows }) });
+    } catch (e) {
+      return sendJson(res, e.status || 500, { error: e.message });
+    }
+  }
+  const shellMatch = route.match(/^\/api\/shells\/([0-9a-f-]{16,64})(?:\/(input|resize|restart|stream))?$/);
+  if (shellMatch) {
+    const [, shellId, action] = shellMatch;
+    const shell = shells.get(shellId);
+    if (!action && req.method === "DELETE") {
+      if (!shell) return sendJson(res, 404, { error: "shell not found" });
+      return sendJson(res, 200, shells.kill(shellId));
+    }
+    if (action === "stream" && req.method === "GET") {
+      const ticket = url.searchParams.get("ticket");
+      const bearerOk = isAuthorized(req);
+      const ticketOk = !bearerOk && consumeSseTicket(ticket, shellId);
+      if (!bearerOk && !ticketOk) {
+        if (ticket) {
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+          res.write(`data: ${JSON.stringify({ kind: "ticket-expired", shellId })}\n\n`);
+          return res.end();
+        }
+        res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify({ error: "unauthorized" }));
+      }
+      if (!shell) return sendJson(res, 404, { error: "shell not found" });
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+      const write = (event) => {
+        if (event.seq) res.write(`id: ${event.seq}\n`);
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      let cursor = Number(url.searchParams.get("lastSeq")) || 0;
+      const lastIdHeader = req.headers["last-event-id"];
+      if (lastIdHeader && Number(lastIdHeader) > cursor) cursor = Number(lastIdHeader);
+      // scrollback replay first (refresh persistence), then live output
+      for (const event of shells.replay(shell, cursor)) write(event);
+      write({ kind: "hello", shell: shells.view(shell), latest: shell.seq });
+      if (shell.status !== "running") {
+        write({ kind: "exit", exitCode: shell.exitCode, reason: shell.exitReason });
+        return res.end();
+      }
+      shell.subscribers.add(write);
+      const heartbeat = setInterval(() => res.write(": ping\n\n"), 15_000);
+      req.on("close", () => { clearInterval(heartbeat); shell.subscribers.delete(write); });
+      return;
+    }
+    if (!shell) return sendJson(res, 404, { error: "shell not found" });
+    if (action === "restart" && req.method === "POST") {
+      return sendJson(res, 200, { shell: shells.restart(shellId) });
+    }
+    if ((action === "input" || action === "resize") && req.method === "POST") {
+      let body;
+      try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+      try {
+        const view = action === "input"
+          ? shells.input(shellId, body.data)
+          : shells.resize(shellId, body.cols, body.rows);
+        return sendJson(res, 200, { shell: view });
+      } catch (e) {
+        return sendJson(res, e.status || 500, { error: e.message });
+      }
+    }
+  }
+  if (route === "/api/shell-ticket" && req.method === "POST") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const shellId = String(body.shellId || "");
+    if (!shells.get(shellId)) return sendJson(res, 404, { error: "shell not found" });
+    return sendJson(res, 200, { ticket: issueSseTicket(shellId) });
+  }
+
   // ZWUI-104: realtime ticket (same single-use ticket discipline as the
   // per-job SSE; scope key is the literal "realtime")
   if (route === "/api/realtime-ticket" && req.method === "POST") {
@@ -1820,7 +1932,7 @@ const server = createServer(async (req, res) => {
         });
       }
       // SSE authenticates inside handleApi (bearer OR short-lived ticket)
-      const isSse = (/^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) || url.pathname === "/api/realtime") && req.method === "GET";
+      const isSse = (/^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) || url.pathname === "/api/realtime" || /^\/api\/shells\/[0-9a-f-]+\/stream$/.test(url.pathname)) && req.method === "GET";
       if (!isSse && !isAuthorized(req)) return sendJson(res, 401, { error: "unauthorized" });
       return await handleApi(req, res, url);
     }

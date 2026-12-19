@@ -1375,3 +1375,30 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .optimistic-send{opacity:.75}
 .sending-label{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#9eaf94}
 .working-tokens{color:#9eaf94}
+
+/* ZWUI-105: per-project interactive shell drawer (user PTY, xterm) */
+.project-shell{position:relative;display:flex;flex-direction:column;flex-shrink:0;min-height:180px;max-height:75dvh;border-top:1px solid #484c47;background:#17171a}
+.project-shell-resizer{position:absolute;top:-4px;left:0;right:0;height:8px;cursor:ns-resize;z-index:5;touch-action:none}
+.project-shell>header{display:flex;align-items:center;gap:7px;white-space:nowrap;overflow:hidden;min-height:31px;padding:0 9px 0 13px;border-bottom:1px solid #26262b;color:#b1b8af;font-size:11.5px;background:#161618}
+.shell-badge{color:#c4d6b6;border-color:#53624c;background:#262d24}
+.project-shell-cwd{color:#7f8a82;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:38%}
+.project-shell>header .icon-button{width:20px;height:22px}
+.project-shell-tabs{display:flex;gap:2px;align-items:center;padding:3px 8px 0;overflow-x:auto;background:#161618}
+.project-shell-tab{display:inline-flex;align-items:center;gap:1px;border:1px solid #2c2c31;border-bottom:0;border-radius:5px 5px 0 0;padding:2px 4px 2px 8px;background:#1d1d20;color:#9aa297;font-size:11px;white-space:nowrap}
+.project-shell-tab.active{background:#17171a;color:#d6d9d5;border-color:#484c47}
+.project-shell-tab>button{display:inline-flex;align-items:center;gap:5px;background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;padding:1px 2px}
+.project-shell-tab small{color:#c46a6a}
+.project-shell-tab-close{opacity:.6}
+.project-shell-tab-close:hover{opacity:1}
+.shell-dot{width:6px;height:6px;border-radius:50%;background:#7bc47f;flex-shrink:0}
+.shell-dot.exited{background:#c46a6a}
+.project-shell-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 13px;background:#2d2620;border-bottom:1px solid #4c4234;color:#e8d9bd;font-size:11.5px}
+.shell-confirm-danger{border-color:#7a4a3a;color:#f0c8b8}
+.project-shell-error{padding:10px 13px;color:#e0a3a3;font-size:12px}
+.project-shell-empty{padding:14px 13px;color:#9aa297;font-size:12px;display:flex;flex-direction:column;gap:9px;align-items:flex-start}
+.project-shell-term{flex:1;min-height:0;padding:4px 2px 2px 8px}
+.project-shell-term .xterm{height:100%}
+.project-shell-keys{display:none;gap:4px;padding:5px 8px calc(5px + env(safe-area-inset-bottom));overflow-x:auto;background:#161618;border-top:1px solid #26262b}
+.project-shell-keys>button{flex-shrink:0;min-width:38px;min-height:32px;border:1px solid #3d413c;border-radius:5px;background:#22241f;color:#c9cec7;font-size:11.5px;font-family:ui-monospace,Consolas,monospace}
+@media(pointer:coarse){.project-shell-keys{display:flex}}
+@media(max-width:560px){.project-shell{max-height:62dvh}.project-shell-cwd{display:none}}

@@ -2521,3 +2521,104 @@ describe("user input resolve route (prompt engine)", () => {
     assert.equal(unknown.status, 404);
   });
 });
+
+// ZWUI-105 (#63): per-project interactive shell (PTY), distinct from the
+// read-only agent terminal. Auth, cwd confinement, env scrub, replay,
+// isolation between projects, resize/kill/restart, audit without input.
+describe("ZWUI-105 project shell", () => {
+  const shellApi = (path, init = {}) => fetch(`${BASE}${path}`, { ...init, headers: { ...auth, ...(init.headers || {}) } });
+  async function collectShell(id, ms = 5000, needle = "") {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    let text = "";
+    try {
+      const r = await fetch(`${BASE}/api/shells/${id}/stream`, { headers: { authorization: `Bearer ${TOKEN}` }, signal: ctrl.signal });
+      assert.equal(r.status, 200);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const line = frame.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(5));
+          if (ev.kind === "output") text += Buffer.from(ev.data, "base64").toString("utf8");
+          if (needle && text.includes(needle)) { ctrl.abort(); return text; }
+        }
+      }
+    } catch { /* abort = deadline or needle reached */ } finally { clearTimeout(timer); }
+    return text;
+  }
+
+  it("PTY shell: pwd/ls in project, env scrubbed, replay, isolation, resize, restart, kill, audit", async () => {
+    const proj = join(ws, "proj");
+    const other = join(ws, "other-proj");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(proj, "shell-marker.txt"), "x");
+
+    // unauthenticated + cwd escape are refused before any spawn
+    assert.equal((await fetch(`${BASE}/api/shells`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd: proj }) })).status, 401);
+    const escape = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: "/etc" }) });
+    assert.equal(escape.status, 400);
+
+    const created = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: proj, cols: 100, rows: 30 }) });
+    assert.equal(created.status, 201);
+    const shell = (await created.json()).shell;
+    assert.equal(shell.cwd, proj);
+    assert.equal(shell.status, "running");
+    assert.ok(shell.pid > 0);
+
+    const send = (data) => shellApi(`/api/shells/${shell.id}/input`, { method: "POST", body: JSON.stringify({ data }) });
+    assert.equal((await send("pwd; ls; echo TOKEN=[$ZCODE_WEB_TOKEN]; tty\n")).status, 200);
+    const out = await collectShell(shell.id, 6000, "/dev/pts/");
+    assert.ok(out.includes(proj), `pwd output missing project path: ${JSON.stringify(out.slice(-400))}`);
+    assert.ok(out.includes("shell-marker.txt"), "ls output missing marker file");
+    assert.ok(out.includes("TOKEN=[]"), "web token leaked into shell env");
+    assert.ok(!out.includes(TOKEN), "token value present in shell output");
+
+    // replay after the fact (refresh persistence): a fresh stream replays
+    // the scrollback buffer without re-running anything
+    const replay = await collectShell(shell.id, 3000, "shell-marker.txt");
+    assert.ok(replay.includes("shell-marker.txt"));
+
+    // resize is accepted and reflected
+    const rz = await shellApi(`/api/shells/${shell.id}/resize`, { method: "POST", body: JSON.stringify({ cols: 120, rows: 40 }) });
+    assert.equal(rz.status, 200);
+    assert.equal((await rz.json()).shell.cols, 120);
+
+    // isolation: the other project lists no shells until one is made there,
+    // and its shell starts in its own cwd
+    const listOther0 = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(other)}`)).json();
+    assert.equal(listOther0.shells.length, 0);
+    const created2 = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: other }) });
+    const shell2 = (await created2.json()).shell;
+    await shellApi(`/api/shells/${shell2.id}/input`, { method: "POST", body: JSON.stringify({ data: "pwd\n" }) });
+    const out2 = await collectShell(shell2.id, 6000, other);
+    assert.ok(out2.includes(other));
+    const listProj = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(proj)}`)).json();
+    assert.deepEqual(listProj.shells.map((s) => s.id), [shell.id]);
+
+    // restart: same id/cwd, new pid, still usable
+    const restarted = await shellApi(`/api/shells/${shell.id}/restart`, { method: "POST", body: "{}" });
+    assert.equal(restarted.status, 200);
+    const shellR = (await restarted.json()).shell;
+    assert.equal(shellR.id, shell.id);
+    assert.notEqual(shellR.pid, shell.pid);
+    await shellApi(`/api/shells/${shell.id}/input`, { method: "POST", body: JSON.stringify({ data: "echo after-restart-$((6*7))\n" }) });
+    assert.ok((await collectShell(shell.id, 6000, "after-restart-42")).includes("after-restart-42"));
+
+    // kill both; list empties; audit log has start/stop, never input text
+    assert.equal((await shellApi(`/api/shells/${shell.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await shellApi(`/api/shells/${shell2.id}`, { method: "DELETE" })).status, 200);
+    const listAfter = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(proj)}`)).json();
+    assert.equal(listAfter.shells.length, 0);
+    const audit = readFileSync(join(home, "web", "shell-audit.log"), "utf8");
+    assert.ok(audit.includes('"event":"start"') && audit.includes('"event":"stop"'));
+    assert.ok(!audit.includes("after-restart"), "audit must never record shell input");
+  });
+});

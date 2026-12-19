@@ -24,6 +24,8 @@ import type { TerminalEntry } from "./Telemetry";
 // demand — off the initial parse tree until first opened
 const AgentTerminalDrawer = lazy(() => import("./Telemetry").then((m) => ({ default: m.AgentTerminalDrawer })));
 const TokenTelemetryDialog = lazy(() => import("./Telemetry").then((m) => ({ default: m.TokenTelemetryDialog })));
+// ZWUI-105: interactive project shell (xterm) also loads on demand
+const ProjectShellDrawer = lazy(() => import("./ProjectShell").then((m) => ({ default: m.ProjectShellDrawer })));
 
 // transcript page size: big enough that the user's own recent prompts are in
 // view when opening an agent-heavy session (tool runs chain many turns per
@@ -139,6 +141,14 @@ export function ChatPanel({
   // dialog, agent terminal drawer, relative/exact byline timestamps
   const [tokenDialog, setTokenDialog] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  // ZWUI-105: project shell drawer open state persists per project; the
+  // shells themselves live server-side and survive refresh/switch
+  const [shellOpen, setShellOpen] = useState(() => {
+    try { return localStorage.getItem(`zcode-shell-open:${cwd}`) === "1"; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(`zcode-shell-open:${cwd}`, shellOpen ? "1" : "0"); } catch {}
+  }, [cwd, shellOpen]);
   const [terminalClearedSig, setTerminalClearedSig] = useState<string | null>(null);
   const [exactTimes, setExactTimes] = useState(() => {
     // timestamps are the default reading mode; the View toggle restores
@@ -1421,6 +1431,11 @@ export function ChatPanel({
                 <span><b>Agent terminal</b><small>Commands Zcode ran in this workspace</small></span>
                 {terminalOpen && <Check size={13} className="success-text" />}
               </button>
+              <button role="menuitemcheckbox" aria-checked={shellOpen} onClick={() => setShellOpen((v) => !v)}>
+                <SquareTerminal size={15} />
+                <span><b>Project shell</b><small>Your interactive shell in this project</small></span>
+                {shellOpen && <Check size={13} className="success-text" />}
+              </button>
               <button role="menuitemcheckbox" aria-checked={exactTimes} onClick={() => setExactTimes((v) => !v)}>
                 <Clock3 size={15} />
                 <span><b>Exact times</b><small>{exactTimes ? "HH:MM bylines" : "Relative bylines (5m ago)"}</small></span>
@@ -1855,6 +1870,16 @@ export function ChatPanel({
         </div>
       )}
       </div>
+
+      <Suspense fallback={null}>
+        <ProjectShellDrawer
+          open={shellOpen}
+          cwd={cwd}
+          client={client}
+          onClose={() => setShellOpen(false)}
+          onNotify={onNotify}
+        />
+      </Suspense>
 
       <Suspense fallback={null}>
         <AgentTerminalDrawer
