@@ -16,6 +16,8 @@ export type Preferences = {
   recentModels: string[];
   /** Per-model reasoning level choice, device-local (model ref → level). */
   reasoningLevels: Record<string, string>;
+  /** Per-session model choice (sessionId -> model ref), device-local. */
+  sessionModels: Record<string, string>;
   mode: string;
   rootPath: string;
   fontSize: FontSize;         // chat text scale, device-local
@@ -29,7 +31,8 @@ const DEFAULT_PREFS: Preferences = {
   model: "",
   recentModels: [],
   reasoningLevels: {},
-  mode: "plan",
+  sessionModels: {},
+  mode: "build",
   rootPath: "",
   fontSize: "m",
   hiddenSessions: [],
@@ -49,9 +52,18 @@ export function loadPrefs(): Preferences {
     return {
       ...DEFAULT_PREFS,
       ...parsed,
+      mode: !parsed.mode || parsed.mode === "plan" ? "build" : parsed.mode,
       recentModels: Array.isArray(parsed.recentModels)
         ? parsed.recentModels.filter((ref): ref is string => typeof ref === "string" && ref.length > 0).slice(0, 8)
         : [],
+      sessionModels:
+        parsed.sessionModels && typeof parsed.sessionModels === "object" && !Array.isArray(parsed.sessionModels)
+          ? Object.fromEntries(
+              Object.entries(parsed.sessionModels)
+                .filter(([, v]) => typeof v === "string" && v.length > 0)
+                .slice(0, 200),
+            )
+          : {},
       reasoningLevels:
         parsed.reasoningLevels && typeof parsed.reasoningLevels === "object" && !Array.isArray(parsed.reasoningLevels)
           ? Object.fromEntries(

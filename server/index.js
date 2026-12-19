@@ -377,6 +377,11 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
   }
   const variants = legacyModelCfg?.reasoning?.variants;
   if (Array.isArray(variants) && variants.length) levels = variants.map(String);
+  // Desktop parity (Rizky 2026-12-19): GPT/Gemini/Grok expose effort levels,
+  // not just disabled/enabled.
+  if ((!levels || levels.join() === "disabled,enabled") && /(gpt|gemini|grok|o[0-9])/i.test(modelId)) {
+    levels = ["low", "medium", "high", "xhigh", "max"];
+  }
   return levels && levels.length ? levels : null;
 }
 
@@ -384,6 +389,48 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
 // selector. Internal entries carry the provider apiKey (server-side only —
 // never send to the client). Returns [] when unconfigured.
 function listModels({ withKeys = false } = {}) {
+  // Desktop parity (ZWUI-097): list from the desktop app's
+  // v2/provider_config.json when present — same providers, order, names,
+  // models and reasoning levels as desktop. Legacy cli/config.json is the
+  // fallback only.
+  try {
+    const desktopPath = join(config.zcodeHome, "v2", "provider_config.json");
+    if (existsSync(desktopPath)) {
+      const doc = JSON.parse(readFileSync(desktopPath, "utf8"));
+      const cfg = doc?.config || {};
+      const rules = cfg.providerConfigRules?.providerRules || [];
+      const order = Array.isArray(cfg.providerOrder) ? cfg.providerOrder : [];
+      const sorted = [...rules].sort((a, b) => {
+        const ia = order.indexOf(a.providerId); const ib = order.indexOf(b.providerId);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      });
+      const modelRules = cfg.modelConfigRules?.providerModelRules || [];
+      const levelsFor = (pid, mid) => {
+        const r = modelRules.find((x) => x.providerId === pid && x.modelId === mid);
+        const values = r?.config?.optionSpecs?.reasoningLevel?.values;
+        return Array.isArray(values) && values.length ? values.map(String) : deriveReasoningLevels(pid, mid, null);
+      };
+      const def = cfg.defaultModelSelection;
+      const main = def?.providerId && def?.modelId ? `${def.providerId}/${def.modelId}` : null;
+      const out = [];
+      for (const rule of sorted) {
+        const pid = rule.providerId; if (!pid) continue;
+        const c = rule.config || {};
+        const ids = [...new Set([...(c.personalModelIds || []), ...(c.modelOrder || [])])];
+        for (const modelId of ids) {
+          const ref = `${pid}/${modelId}`;
+          const levels = levelsFor(pid, modelId);
+          out.push({
+            ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
+            model: modelId, displayName: modelId, isDefault: ref === main,
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+            ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
+          });
+        }
+      }
+      if (out.length) return out;
+    }
+  } catch { /* fall through to legacy */ }
   try {
     const cfg = JSON.parse(readFileSync(cliStatus().configPath, "utf8"));
     const providers = cfg.provider || {};
@@ -405,7 +452,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels[0] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),
@@ -738,6 +785,8 @@ async function handleApi(req, res, url) {
           return sendJson(res, 403, { error: "session outside allowed roots" });
         }
         session.goal = store.goal(session.id);
+        session.lastModel = store.lastModel(session.id);
+        session.subagents = store.subagents(session.id);
         const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 5, 1), 400);
         const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
         page = store.transcript(session.id, { limit, offset });
@@ -1090,7 +1139,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 404, { error: "session not found (or outside allowed roots)" });
     }
     try {
-      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers });
+      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers, cwd });
       return sendJson(res, 200, { ok: true, action: result.action });
     } catch (e) {
       return sendJson(res, e.status || 500, { error: e.message, code: e.code });
@@ -1193,7 +1242,7 @@ async function handleApi(req, res, url) {
       }
     }
 
-    const mode = config.allowedModes.includes(body.mode) ? body.mode : "plan";
+    const mode = config.allowedModes.includes(body.mode) ? body.mode : (config.allowedModes.includes("build") ? "build" : config.allowedModes[0]);
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
     // reasoning level: optional per-send choice, validated against the
     // model's derived levels (builtin rules or the user's variants)

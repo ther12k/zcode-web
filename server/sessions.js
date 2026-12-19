@@ -22,14 +22,42 @@ const ANALYTICS_ERROR_RETRY_MS = 30_000;
 
 // Compact artifact summary for a tool part (shape: CLI 0.16.5
 // {type:"tool", tool, callID, state:{status, input, output…}}).
-function toolSummary(part) {
+function toolSummary(part, interactionIds = new Map()) {
   const input = part.state?.input || {};
   const primary = input.command || input.filePath || input.path || input.query || input.pattern || input.url;
-  return {
+  const summary = {
     name: part.tool || "tool",
     status: part.state?.status || "unknown",
-    detail: String(primary || JSON.stringify(input)).slice(0, 160),
+    createdAt: Number(part.state?.time?.start) || null,
+    detail: String(primary || JSON.stringify(input)).slice(0, 8000),
   };
+  // AskUserQuestion is persisted as a tool part BEFORE the user answers,
+  // including when the turn runs in the desktop app. Carry the full
+  // structured questions (not the 160-char detail) so the web UI can show
+  // the same waiting card the desktop shows.
+  if (part.tool === "AskUserQuestion" && Array.isArray(input.questions)) {
+    summary.callId = String(part.callID || "");
+    summary.interactionId = interactionIds.get(summary.callId) || "";
+    summary.questions = input.questions
+      .filter((q) => q && typeof q === "object" && q.question && Array.isArray(q.options))
+      .slice(0, 4)
+      .map((q) => ({
+        question: String(q.question).slice(0, 2000),
+        header: String(q.header || "Question").slice(0, 80),
+        multiSelect: Boolean(q.multiSelect),
+        options: q.options
+          .filter((o) => o && typeof o === "object" && (o.label || o.value))
+          .slice(0, 8)
+          .map((o) => ({
+            label: String(o.label ?? o.value).slice(0, 300),
+            ...(o.description ? { description: String(o.description).slice(0, 500) } : {}),
+          })),
+      }));
+    if (summary.questions.length) {
+      summary.detail = `${summary.questions[0].header}: ${summary.questions[0].question}`.slice(0, 160);
+    }
+  }
+  return summary;
 }
 
 // Desktop artifacts are stored as file parts. Some resolve through the
@@ -188,6 +216,24 @@ export class SessionStore {
         ORDER BY time_updated DESC LIMIT ?`,
       [...scope.params, limit]
     ).map((r) => ({ id: r.id, title: r.title, directory: r.directory, updatedAt: Number(r.time_updated) }));
+  }
+
+  lastModel(sessionId) {
+    try {
+      const r = this.query(
+        `SELECT provider_id, model_id, variant, mode FROM model_usage
+          WHERE session_id = ? ORDER BY started_at DESC LIMIT 1`, [sessionId])[0];
+      return r ? { providerId: r.provider_id, modelId: r.model_id, variant: r.variant, mode: r.mode } : null;
+    } catch { return null; }
+  }
+
+  subagents(sessionId) {
+    try {
+      return this.query(
+        `SELECT l.child_session_id AS id, l.label, l.agent_type AS agentType, l.model, l.status, l.phase, s.title, l.time_updated AS updatedAt
+           FROM session_task_link l LEFT JOIN session s ON s.id = l.child_session_id
+          WHERE l.parent_session_id = ? ORDER BY l.time_updated DESC LIMIT 50`, [sessionId]);
+    } catch { return []; }
   }
 
   // Goal/target for a session (real CLI data from session_target).
@@ -350,6 +396,21 @@ export class SessionStore {
       );
     } catch { /* table missing */ }
 
+    // toolCallId -> interactionId for AskUserQuestion, from the runtime
+    // auto-resolution entries the CLI persists when a question is asked.
+    const interactionIds = new Map();
+    try {
+      for (const e of this.query(
+        `SELECT data FROM session_entry WHERE session_id = ? AND type = 'runtime/user_input_auto_resolution'`,
+        [sessionId]
+      )) {
+        try {
+          const d = JSON.parse(e.data);
+          if (d.toolCallId && d.interactionId) interactionIds.set(String(d.toolCallId), String(d.interactionId));
+        } catch { /* malformed entry */ }
+      }
+    } catch { /* older store without session_entry */ }
+
     const turns = [];
     for (const r of pageAsc) {
       let msg = {};
@@ -384,7 +445,7 @@ export class SessionStore {
         // a compaction is stored twice (timeline part + compaction part);
         // one row per operationId
         if (timelineEntry && !turn.timeline.some((e) => e.op === part.operationId)) turn.timeline.push(timelineEntry);
-        if (part.type === "tool") turn.tools.push(toolSummary(part));
+        if (part.type === "tool") turn.tools.push(toolSummary(part, interactionIds));
         else if (part.type === "file") turn.files.push(fileSummary(part));
         if (timelineEntry) timelineEntry.op = part.operationId || undefined;
       }

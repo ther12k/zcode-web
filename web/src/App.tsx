@@ -218,25 +218,52 @@ export function App() {
   // real CLI skills for the launcher (fetched once per page load)
   const [skills, setSkills] = useState<{ list: import("./api/client").SkillInfo[]; loading: boolean; error: string | null }>({ list: [], loading: true, error: null });
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
-  const [toast, setToast] = useState<{ text: string; type: "success" | "error"; key: number } | null>(null);
+  const [toast, setToast] = useState<{ text: string; type: "success" | "error"; key: number; actionLabel?: string; onAction?: () => void } | null>(null);
+  const [recentCollapsed, setRecentCollapsed] = useState(() => { try { return localStorage.getItem("zcode-recent-collapsed") === "1"; } catch { return false; } });
+  const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
+  const [disabledSkills, setDisabledSkills] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("zcode-disabled-skills") || "[]"); } catch { return []; } });
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const notify = useCallback((text: string, type: "success" | "error" = "success") => {
-    setToast({ text, type, key: Date.now() });
+  const notify = useCallback((text: string, type: "success" | "error" = "success", action?: { label: string; run: () => void }) => {
+    setToast({ text, type, key: Date.now(), actionLabel: action?.label, onAction: action?.run });
     if (toastTimer.current) clearTimeout(toastTimer.current);
-    // errors need reading time; successes are confirmations
-    toastTimer.current = setTimeout(() => setToast(null), type === "error" ? 6000 : 3500);
+    // errors/undo need reading time; successes are confirmations
+    toastTimer.current = setTimeout(() => setToast(null), type === "error" || action ? 8000 : 3500);
   }, []);
+  // archive/hide is destructive-feeling: always offer Undo (Rizky 2026-12-19)
+  const hideWithUndo = useCallback((id: string, label: string) => {
+    updatePrefs({ hiddenSessions: [...new Set([...prefs.hiddenSessions, id])] });
+    notify(`Archived “${label}” on this device.`, "success", {
+      label: "Undo",
+      run: () => updatePrefs({ hiddenSessions: prefs.hiddenSessions.filter((x) => x !== id) }),
+    });
+  }, [notify, prefs.hiddenSessions, updatePrefs]);
 
   // ZWUI-054: a phone whose layout viewport is ~980px is rendering Chrome's
   // "Desktop site" mode (or a tab from before an update) — the mobile shell
   // cannot apply there. Say so once, instead of leaving a zoomed-out desktop.
   useEffect(() => {
-    const coarse = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
-    const phone = /Android|iPhone/.test(navigator.userAgent);
-    if (coarse && phone && window.innerWidth >= 900 && window.innerWidth <= 1180) {
-      notify("Zoomed-out view — turn off Chrome's ⋮ 'Desktop site' and reload for the mobile layout.", "error");
-    }
+    // Re-check on resize/orientation change too: rotating or toggling
+    // "Desktop site" after load must not leave a blank/zoomed shell.
+    // Notify once per entry into the bad range, reset when it clears.
+    let warned = false;
+    const check = () => {
+      const coarse = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
+      const phone = /Android|iPhone/.test(navigator.userAgent);
+      const bad = coarse && phone && window.innerWidth >= 900 && window.innerWidth <= 1180;
+      if (bad && !warned) {
+        warned = true;
+        notify("Zoomed-out view — turn off Chrome's ⋮ 'Desktop site' and reload for the mobile layout.", "error");
+      } else if (!bad) warned = false;
+    };
+    check();
+    window.addEventListener("resize", check);
+    window.addEventListener("orientationchange", check);
+    return () => {
+      window.removeEventListener("resize", check);
+      window.removeEventListener("orientationchange", check);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -633,7 +660,7 @@ export function App() {
                 })()}>
                   {compacting ? <LoaderCircle size={14} className="spin" /> : <FoldVertical size={14} />}Compact history
                 </button>
-                <button role="menuitem" onClick={() => { updatePrefs({ hiddenSessions: prefs.hiddenSessions.includes(activeSessionId) ? prefs.hiddenSessions.filter((x) => x !== activeSessionId) : [...prefs.hiddenSessions, activeSessionId] }); notify("Hidden on this device."); setTaskMenu(false); }}>
+                <button role="menuitem" onClick={() => { const wasHidden = prefs.hiddenSessions.includes(activeSessionId); if (wasHidden) { updatePrefs({ hiddenSessions: prefs.hiddenSessions.filter((x) => x !== activeSessionId) }); notify("Unhidden on this device."); } else hideWithUndo(activeSessionId, activeSession?.title || activeSessionId); setTaskMenu(false); }}>
                   <Archive size={14} />{prefs.hiddenSessions.includes(activeSessionId) ? "Unhide on this device" : "Hide on this device"}
                 </button>
                 <div className="popover-divider" />
@@ -650,7 +677,7 @@ export function App() {
         </div>
       </header>
 
-      <aside className="sidebar" aria-label="Workspace navigation">
+      <aside className={`sidebar ${recentCollapsed ? "recent-collapsed" : ""}`} aria-label="Workspace navigation">
         <div className="primary-nav">
           <button className="nav-button new-task-button" onClick={navigateNewChat} title="New task"><SquarePen size={16} /><span className="nav-label">New task</span></button>
           <button className="nav-button" onClick={() => setModal("search")} title="Search sessions"><Search size={16} /><span className="nav-label">Search</span><kbd>⌘ K</kbd></button>
@@ -676,15 +703,21 @@ export function App() {
           </div>
         </div>
         <div className="sidebar-section">
-          <span>{sidebarView === "projects" ? "PROJECTS" : "RECENT"}</span>
+          <button className="sidebar-section-toggle" aria-expanded={!recentCollapsed} title={recentCollapsed ? "Expand" : "Collapse"}
+            onClick={() => { const v = !recentCollapsed; setRecentCollapsed(v); try { localStorage.setItem("zcode-recent-collapsed", v ? "1" : "0"); } catch {} }}>
+            {recentCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+            {sidebarView === "projects" ? <FolderClosed size={15} /> : <History size={15} />}
+            <span className="nav-label">{sidebarView === "projects" ? "Projects" : "Recent"}</span>
+          </button>
           <div>
+            <IconButton label="Expand — search sessions" onClick={() => setModal("search")}><Eye size={14} /></IconButton>
             {navOpen && isNarrowNav && (
               <IconButton label="Close navigation" className="drawer-close" onClick={() => setNavOpen(false)}><X size={14} /></IconButton>
             )}
             <IconButton label="New chat" onClick={navigateNewChat}><Plus size={14} /></IconButton>
           </div>
         </div>
-        <div className="project-list">
+        {!recentCollapsed && (<div className="project-list">
           {sidebarView === "sessions" ? (
             <div className="sessions-list">
               {prefs.pinnedSessions.length > 0 && (
@@ -730,24 +763,67 @@ export function App() {
                     prefs={prefs}
                     onSelect={() => selectSession(s.id, s.directory)}
                     onPin={(pin) => updatePrefs({ pinnedSessions: pin ? [...prefs.pinnedSessions, s.id] : prefs.pinnedSessions.filter((x) => x !== s.id) })}
-                    onHide={() => updatePrefs({ hiddenSessions: [...prefs.hiddenSessions, s.id] })}
+                    onHide={() => hideWithUndo(s.id, prefs.displayAliases[s.id] || s.title || s.id)}
                   />
                 ))}
               {!recent.length && <p className="no-tasks">No sessions yet.</p>}
             </div>
           ) : (
             <ProjectGroups
-              roots={roots}
+              activeDirectory={cwd}
               activeSessionId={activeSessionId}
               pinnedSessions={prefs.pinnedSessions}
+              hiddenSessions={prefs.hiddenSessions}
+              sort={sidebarSort}
               onSelectSession={selectSession}
               onSelectProject={(dir) => { updatePrefs({ rootPath: dir }); navigateToCwd(dir); }}
             />
           )}
-        </div>
+        </div>)}
         <div className="secondary-nav">
-          <button className="nav-button" title="Skills" onClick={() => setModal("skills")}><WandSparkles size={15} /><span className="nav-label">Skills</span><span className="nav-count">{skills.loading ? "…" : skills.list.length || ""}</span></button>
-          <button className="nav-button" title="Workspace tools" onClick={() => setModal("tools")}><Unplug size={15} /><span className="nav-label">Workspace tools</span><span className="tools-dot" /></button>
+          <div className="nav-expand-row">
+            <button className="nav-button" title="Skills" aria-expanded={skillsExpanded} onClick={() => setSkillsExpanded((v) => !v)}>{skillsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<WandSparkles size={15} /><span className="nav-label">Skills</span><span className="nav-count">{skills.loading ? "…" : skills.list.length || ""}</span></button>
+            <IconButton label="Expand skills" onClick={() => setModal("skills")}><Eye size={14} /></IconButton>
+          </div>
+          {skillsExpanded && (
+            <div className="nav-sublist" aria-label="Skills list">
+              {skills.loading && <p className="no-tasks">Loading skills…</p>}
+              {skills.error && <p className="no-tasks">{skills.error}</p>}
+              {skills.list.slice(0, 30).map((sk) => {
+                const off = disabledSkills.includes(sk.name);
+                return (
+                  <div key={sk.name} className={`nav-subrow ${off ? "is-off" : ""}`}>
+                    <button className="nav-subrow-main" title={sk.description || sk.name} disabled={off}
+                      onClick={() => setDraft({ text: `Use the ${sk.name} skill: `, key: Date.now() })}>
+                      <span>{sk.name}</span><small>{sk.scope}</small>
+                    </button>
+                    <button className="skill-toggle" role="switch" aria-checked={!off} aria-label={`${off ? "Enable" : "Disable"} ${sk.name} on this device`}
+                      title={off ? "Off on this device — click to enable" : "On — click to turn off on this device"}
+                      onClick={() => { const next = off ? disabledSkills.filter((x) => x !== sk.name) : [...disabledSkills, sk.name]; setDisabledSkills(next); try { localStorage.setItem("zcode-disabled-skills", JSON.stringify(next)); } catch {} }}>
+                      {off ? "Off" : "On"}
+                    </button>
+                  </div>
+                );
+              })}
+              {!skills.loading && !skills.list.length && <p className="no-tasks">No skills found.</p>}
+            </div>
+          )}
+          <div className="nav-expand-row">
+            <button className="nav-button" title="Workspace" aria-expanded={workspaceExpanded} onClick={() => setWorkspaceExpanded((v) => !v)}>{workspaceExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Unplug size={15} /><span className="nav-label">Workspace</span><span className="tools-dot" /></button>
+            <IconButton label="Expand workspace tools" onClick={() => setModal("tools")}><Eye size={14} /></IconButton>
+          </div>
+          {workspaceExpanded && (
+            <div className="nav-sublist" aria-label="Workspaces list">
+              {roots.map((r) => (
+                <div key={r} className={`nav-subrow ${r === cwd ? "is-current" : ""}`}>
+                  <button className="nav-subrow-main" title={r} onClick={() => { updatePrefs({ rootPath: r }); navigateToCwd(r); }}>
+                    <FolderClosed size={13} /><span>{r.split("/").filter(Boolean).pop() || r}</span><small>{r}</small>
+                  </button>
+                </div>
+              ))}
+              {!roots.length && <p className="no-tasks">No workspaces.</p>}
+            </div>
+          )}
           <button className="nav-button" title="Help and shortcuts" onClick={() => setModal("shortcuts")}><CircleHelp size={15} /><span className="nav-label">Help & shortcuts</span><CircleHelp size={12} className="nav-end" /></button>
         </div>
         <div className="profile-section">
@@ -859,7 +935,7 @@ export function App() {
         ) : (
           <div className="pane-rail" aria-label="Preview panel collapsed">
             <IconButton label="Show preview panel" onClick={() => setRightCollapsed(false)}><PanelRight size={15} /></IconButton>
-            <span className="rail-label">Preview</span>
+            <span className="rail-label">{({overview:"Overview",changes:"Changes",code:"Files",preview:"Preview",issues:"Issues",workflow:"Artifacts"} as Record<string,string>)[localStorage.getItem("zcode-right-tab") || "overview"] || "Overview"}</span>
           </div>
         )}
       </div>
@@ -937,6 +1013,9 @@ export function App() {
         <div className={`toast ${toast.type}`} role={toast.type === "error" ? "alert" : "status"} key={toast.key}>
           {toast.type === "error" ? <CircleHelp size={16} /> : <CheckCircle2 size={16} />}
           <span>{toast.text}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button className="toast-action" onClick={() => { toast.onAction?.(); setToast(null); }}>{toast.actionLabel}</button>
+          )}
           <button aria-label="Dismiss notification" onClick={() => setToast(null)}><X size={13} /></button>
         </div>
       )}
@@ -1036,108 +1115,131 @@ function RenameDialog({ title, busy, onChange, onCancel, onSubmit }: {
   );
 }
 
-function ProjectGroups({ roots, activeSessionId, pinnedSessions, onSelectSession, onSelectProject }: {
-  roots: string[];
+function ProjectGroups({ activeDirectory, activeSessionId, pinnedSessions, hiddenSessions, sort, onSelectSession, onSelectProject }: {
+  activeDirectory: string;
   activeSessionId: string | null;
   pinnedSessions: string[];
+  hiddenSessions: string[];
+  sort: "recent" | "name";
   onSelectSession: (id: string, directory: string) => void;
   onSelectProject: (dir: string) => void;
 }) {
   const token = (() => { try { return localStorage.getItem("zcode-web-token") || ""; } catch { return ""; } })();
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const [dirsByRoot, setDirsByRoot] = useState<Record<string, string[]>>({});
+  const [recentRows, setRecentRows] = useState<SessionRow[]>([]);
   const [sessionsByDir, setSessionsByDir] = useState<Record<string, SessionRow[]>>({});
+  const [loadingDir, setLoadingDir] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const initialized = useRef(false);
+
+  // Projects are the directories sessions actually belong to — not the
+  // workspace root or its immediate folders. A session has one directory
+  // (its project cwd); many sessions share it, and a new task outside a
+  // project uses the Workspace root itself.
+  const groups = useMemo(() => {
+    const byDir = new Map<string, SessionRow[]>();
+    for (const row of recentRows) {
+      if (!row.directory || hiddenSessions.includes(row.id)) continue;
+      const rows = byDir.get(row.directory) || [];
+      rows.push(row);
+      byDir.set(row.directory, rows);
+    }
+    const label = (dir: string) => (dir.endsWith("/Workspace") ? "No project" : baseName(dir));
+    return [...byDir.entries()]
+      .map(([dir, rows]) => ({ dir, rows, label: label(dir), updatedAt: Math.max(...rows.map((r) => r.updatedAt || 0)) }))
+      .sort((a, b) => (sort === "name" ? a.label.localeCompare(b.label) : b.updatedAt - a.updatedAt));
+  }, [recentRows, hiddenSessions, sort]);
+
+  const fetchSessions = useCallback(async (dir: string) => {
+    setLoadingDir(dir);
+    try {
+      const r = await fetch(`/api/sessions?cwd=${encodeURIComponent(dir)}`, { headers: { authorization: `Bearer ${token}` } });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setSessionsByDir((m) => ({ ...m, [dir]: j.sessions || [] }));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoadingDir((cur) => (cur === dir ? null : cur));
+    }
+  }, [token]);
 
   useEffect(() => {
     let alive = true;
-    void (async () => {
-      try {
-        const r = await fetch("/api/projects", { headers: { authorization: `Bearer ${token}` } });
+    void fetch("/api/sessions/recent?limit=100", { headers: { authorization: `Bearer ${token}` } })
+      .then(async (r) => {
         const j = await r.json();
-        if (!alive) return;
-        const map: Record<string, string[]> = {};
-        for (const root of j.roots || []) map[root.path] = root.projects;
-        setDirsByRoot(map);
-      } catch (e) {
-        if (alive) setError((e as Error).message);
-      }
-    })();
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        return j;
+      })
+      .then((j) => { if (alive) setRecentRows(j.sessions || []); })
+      .catch((e) => { if (alive) setError((e as Error).message); });
     return () => { alive = false; };
   }, [token]);
 
-  async function toggle(dir: string) {
-    setOpen((o) => ({ ...o, [dir]: !o[dir] }));
-    // expanding a root group refreshes its directory listing so newly
-    // created projects appear without a reload
-    if (roots.includes(dir)) {
-      try {
-        const r = await fetch("/api/projects", { headers: { authorization: `Bearer ${token}` } });
-        const j = await r.json();
-        setDirsByRoot((m) => ({ ...m, ...(Object.fromEntries((j.roots || []).map((x: { path: string; projects: string[] }) => [x.path, x.projects]))) }));
-      } catch { /* keep previous listing */ }
+  // Open the active session's project first so all of its sessions are
+  // visible immediately; other projects load their full list on expand.
+  useEffect(() => {
+    if (!groups.length) return;
+    const target = groups.find((g) => g.dir === activeDirectory)?.dir || groups[0].dir;
+    if (!initialized.current) {
+      initialized.current = true;
+      setOpen({ [target]: true });
+      void fetchSessions(target);
+    } else if (activeDirectory && groups.some((g) => g.dir === activeDirectory) && !sessionsByDir[activeDirectory]) {
+      void fetchSessions(activeDirectory);
     }
-    // re-fetch on every expand: a cached list hides newly finished chats
-    void fetch(`/api/sessions?cwd=${encodeURIComponent(dir)}`, { headers: { authorization: `Bearer ${token}` } })
-      .then((r) => r.json())
-      .then((j) => setSessionsByDir((m) => ({ ...m, [dir]: j.sessions || [] })))
-      .catch(() => setSessionsByDir((m) => ({ ...m, [dir]: m[dir] || [] })));
+  }, [groups, activeDirectory, fetchSessions, sessionsByDir]);
+
+  function toggle(dir: string) {
+    const next = !open[dir];
+    setOpen((o) => ({ ...o, [dir]: next }));
+    if (next) void fetchSessions(dir);
   }
 
   if (error) return <div className="danger-text">{error}</div>;
+  if (!groups.length) return <p className="no-tasks">No project sessions yet.</p>;
 
   return (
     <>
-      {roots.map((root) => {
-        const dirs = dirsByRoot[root] || [];
+      {groups.map((group) => {
+        const exactRows = sessionsByDir[group.dir];
+        const rows = [...(exactRows || group.rows)]
+          .filter((s) => !hiddenSessions.includes(s.id))
+          .sort((a, b) => Number(pinnedSessions.includes(b.id)) - Number(pinnedSessions.includes(a.id)) || (b.updatedAt || 0) - (a.updatedAt || 0));
+        const isOpen = !!open[group.dir];
+        const relDir = group.dir.replace(/^\/home\/[^/]+\//, "");
+        const parent = group.label === "No project" ? "Workspace" : relDir.split("/").filter(Boolean).slice(0, -1).join(" / ");
+        const count = exactRows ? `${rows.length}${exactRows.length >= 100 ? "+" : ""}` : `${rows.length}+`;
         return (
-          <div className="sidebar-group" key={root}>
-            <div className="group-heading">
-              <button className="group-toggle" onClick={() => toggle(root)} aria-expanded={!!open[root]}>
-                <ChevronDown size={12} className={open[root] ? "" : "rotate-negative-90"} />
+          <div className="project-group" key={group.dir}>
+            <div className="project-heading">
+              <button className="project-toggle" onClick={() => toggle(group.dir)} aria-expanded={isOpen} title={group.dir}>
+                <ChevronRight size={13} className={isOpen ? "rotate-90" : ""} />
                 <FolderClosed size={14} className="folder-color" />
-                <span>{baseName(root)}</span>
-                <span className="project-task-count">{dirs.length}</span>
+                <span className="project-name-wrap">
+                  <strong>{group.label}</strong>
+                  <small>{parent || group.dir}</small>
+                </span>
+                <span className="project-task-count" title={exactRows ? "Sessions in this project" : "Recent sessions — expand for all"}>{count}</span>
               </button>
-              <IconButton label={`New chat in ${baseName(root)}`} onClick={() => onSelectProject(root)}><Plus size={12} /></IconButton>
+              <IconButton label={`New chat in ${group.label}`} onClick={() => onSelectProject(group.dir)}><Plus size={12} /></IconButton>
             </div>
-            {open[root] && (
-              <div className="group-projects">
-                {!dirs.length && <p className="no-tasks">No projects in this root.</p>}
-                {dirs.map((d) => {
-                  const dir = root.replace(/\/$/, "") + "/" + d;
-                  // pinned sessions always float to the top of their project
-                  const rows = [...(sessionsByDir[dir] || [])].sort(
-                    (a, b) => Number(pinnedSessions.includes(b.id)) - Number(pinnedSessions.includes(a.id)),
-                  );
-                  const isOpen = open[dir];
-                  return (
-                    <div className="project-group" key={dir}>
-                      <div className="project-heading">
-                        <button className="project-toggle" onClick={() => toggle(dir)} aria-expanded={!!isOpen}>
-                          <ChevronRight size={12} className={isOpen ? "rotate-90" : ""} />
-                          <FolderClosed size={13} className="folder-color" />
-                          <span>{d}</span>
-                        </button>
-                        <IconButton label={`Open ${d}`} onClick={() => onSelectProject(dir)}><ChevronRight size={12} /></IconButton>
-                      </div>
-                      {isOpen && (
-                        <div className="project-tasks">
-                          {(rows || []).map((s) => (
-                            <div className={`task-row ${activeSessionId === s.id ? "active" : ""} ${s.active ? "is-working" : ""}`} key={s.id}>
-                              <button className="task-link" onClick={() => onSelectSession(s.id, s.directory || dir)} title={s.title}>
-                                <span className={`task-dot ${activeSessionId === s.id ? "current" : ""} ${s.active ? "working" : ""}`} />
-                                <span className="task-title-wrap"><span className="task-title">{s.title || s.id}</span></span>
-                                <time>{relativeTime(s.updatedAt)}</time>
-                              </button>
-                            </div>
-                          ))}
-                          {rows && !rows.length && <p className="no-tasks">No sessions.</p>}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+            {isOpen && (
+              <div className="project-tasks">
+                {loadingDir === group.dir && !exactRows && <p className="no-tasks">Loading sessions…</p>}
+                {rows.map((s) => (
+                  <div className={`task-row ${activeSessionId === s.id ? "active" : ""} ${s.active ? "is-working" : ""}`} key={s.id}>
+                    <button className="task-link" onClick={() => onSelectSession(s.id, s.directory || group.dir)} title={s.title}>
+                      <span className={`task-dot ${activeSessionId === s.id ? "current" : ""} ${s.active ? "working" : ""}`} />
+                      <span className="task-title-wrap">
+                        <span className="task-title">{s.title || s.id}</span>
+                        <time>{relativeTime(s.updatedAt)}{pinnedSessions.includes(s.id) ? " · pinned" : ""}</time>
+                      </span>
+                    </button>
+                  </div>
+                ))}
+                {exactRows && !rows.length && <p className="no-tasks">No sessions.</p>}
               </div>
             )}
           </div>
@@ -1162,12 +1264,12 @@ function SessionRow({ row, active, working, prefs, onSelect, onPin, onHide }: {
     <div className={`task-row ${active ? "active" : ""} ${pinned ? "is-pinned" : ""} ${working ? "is-working" : ""}`}>
       <button className="task-link" onClick={onSelect} title={`${row.title}${row.directory ? ` — ${row.directory}` : ""}`}>
         <span className={`task-dot ${active ? "current" : ""} ${working ? "working" : ""}`} />
-        {/* desktop row shape: one line — title ellipsized, project + recency
-           right-aligned (the global list spans projects, so the project tag
-           stays visible; the full directory rides the tooltip) */}
+        {/* desktop row shape: two lines — title line 1, project + time
+           line 2 (grid placement in reference.css; full directory rides
+           the tooltip) */}
+        <span className="task-project" title={row.directory}>{baseName(row.directory)}</span>
         <span className="task-title">{prefs.displayAliases[row.id] || row.title || row.id}</span>
         <span className="task-meta">
-          <span className="task-project" title={row.directory}>{baseName(row.directory)}</span>
           <time>{relativeTime(row.updatedAt)}</time>
         </span>
       </button>
