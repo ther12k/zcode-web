@@ -1409,7 +1409,7 @@ export function ChatPanel({
         {!historyLoading && (() => {
           const grouped: typeof history.turns = [];
           for (const t of history.turns) {
-            const stepsOnly = t.role !== "user" && !t.text.trim();
+            const stepsOnly = t.role !== "user" && !t.text.trim() && !t.error;
             const prev = grouped[grouped.length - 1] as any;
             if (stepsOnly && prev?._stepsGroup) { prev.tools = [...(prev.tools || []), ...(t.tools || [])]; prev.timeline = [...(prev.timeline || []), ...(t.timeline || [])]; prev.reasoning = [prev.reasoning, t.reasoning].filter(Boolean).join("\n"); }
             else grouped.push(stepsOnly ? { ...t, _stepsGroup: true } as any : t);
@@ -1621,7 +1621,7 @@ export function ChatPanel({
             above) drops its duplicated content — the persisted turn owns the
             byline, footer and details now. Failures never fold: the error and
             its retry must stay visible */ }
-        {(run.answer || run.reasoning || localBusy || run.error || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error) && (
+        {(run.answer || run.reasoning || localBusy || run.error || run.phase === "cancelled" || run.phase === "succeeded" || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error || run.phase === "cancelled") && (
           <article className="agent-message">
             <div className="agent-byline">
               {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
