@@ -1350,6 +1350,10 @@ async function handleApi(req, res, url) {
         model: modelEntry?.ref || null,
         attachments,
         reasoningLevel,
+        // Dot round3 P2: consent is payload identity on BOTH idempotency
+        // paths (this lookup and JobManager.start) — same key + changed
+        // consent conflicts instead of replaying the unconfirmed job
+        confirmNewSession: body.confirmNewSession === true,
       });
       if (existing) {
         return sendJson(res, 200, {

@@ -141,14 +141,18 @@ export class ShellManager {
     shell.status = "running";
     shell.exitCode = null;
     shell.exitReason = null;
-    proc.stdout.on("data", (buf) => this.onOutput(shell, buf));
-    proc.stderr.on("data", (buf) => this.onOutput(shell, buf));
+    // Dot round3 P3: EVERY callback is generation-bound, not just terminal
+    // finalization — buffered output or a late error from an old helper
+    // must not enter the restarted terminal's (cleared) scrollback.
+    proc.stdout.on("data", (buf) => this.onOutput(shell, buf, proc));
+    proc.stderr.on("data", (buf) => this.onOutput(shell, buf, proc));
     // A spawn failure may emit "error" WITHOUT a following "exit" (Dot
     // round2 P2): finalize the active spawn exactly once on whichever
     // terminal signal arrives first, so a dead shell never stays listed
     // as running or keeps occupying capacity.
     proc.on("error", (err) => {
-      this.onOutput(shell, Buffer.from(`\r\n[zcode-web shell failed to start: ${err.message}]\r\n`));
+      if (shell.proc !== proc) return; // old generation: drop entirely
+      this.onOutput(shell, Buffer.from(`\r\n[zcode-web shell failed to start: ${err.message}]\r\n`), proc);
       this.finalizeSpawn(shell, proc, null, `spawn failed: ${err.message}`);
     });
     proc.on("exit", (code, signal) => {
@@ -171,7 +175,10 @@ export class ShellManager {
     return true;
   }
 
-  onOutput(shell, buf) {
+  onOutput(shell, buf, proc) {
+    // generation filter (Dot round3 P3): output from a replaced proc is
+    // stale by definition — drop it before it touches scrollback/activity
+    if (proc && shell.proc !== proc) return;
     shell.lastActivityAt = Date.now();
     const chunk = { seq: ++shell.seq, data: Buffer.from(buf) };
     shell.chunks.push(chunk);

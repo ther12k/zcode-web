@@ -828,3 +828,121 @@ test("held answers: permission mismatch and recovered user-input mismatch settle
   assert.equal(isSessionNotFoundError({ code: -32000, message: "dependency not found; session expired" }), false);
   assert.equal(isSessionNotFoundError({ data: { code: "session_not_found" }, message: "x" }), true);
 });
+
+// Dot round3 P2: a consented follow-up replaces the missing session while
+// a second send is already queued under the OLD id. The queued send must
+// settle visibly (never forwarded without its own consent, never left
+// queued); with its own consent it dispatches and creates its OWN chat.
+test("replacement: queued old-owner send settles visibly; consented one dispatches own", async () => {
+  const mkStubMgr = () => {
+    const host = {
+      listeners: new Set(), sessions: new Map(),
+      pendingPermissions: new Map(), pendingUserInputs: new Map(),
+      sent: [], ensureResolvers: [], ensureCalls: [],
+      ensureSession(opts) {
+        host.ensureCalls.push(opts);
+        return new Promise((res) => host.ensureResolvers.push(res));
+      },
+      async send(sessionId, text) { host.sent.push([sessionId, text]); },
+      levelFor: () => null,
+      refreshLevels: async () => null,
+      stop: async () => {},
+      sweepInteractions: () => {},
+      setMode: async () => {},
+    };
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    return { mgr, host };
+  };
+  const completeTurn = (host, sessionId) => {
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId, type: "turn.completed", payload: {} } });
+    }
+  };
+
+  // unconsented queued send: settled failed, not forwarded, queue empty
+  {
+    const { mgr, host } = mkStubMgr();
+    const { job: j1 } = mgr.start({ text: "first consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    await waitFor(() => host.ensureCalls.length === 1, 5000, "ensure in flight");
+    const { job: j2, queued } = mgr.start({ text: "second queued", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan" });
+    assert.equal(queued, true);
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 1);
+    host.ensureResolvers[0]({ sessionId: "sess_new", resumed: false });
+    await waitFor(() => j2.status === "failed", 5000, "queued send settled");
+    assert.match(j2.error, /not forwarded/);
+    assert.equal(j2.lines.at(-1)?.code, "SESSION_REPLACED", "visible terminal done event");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0, "old-owner queue drained");
+    assert.deepEqual(host.sent, [["sess_new", "first consented"]], "second send never forwarded");
+    completeTurn(host, "sess_new");
+    await waitFor(() => j1.status === "succeeded", 5000, "first job completes");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0);
+    assert.equal(j2.status, "failed");
+  }
+
+  // consented queued send: stays queued, then dispatches under its OWN
+  // authorization and creates its own replacement chat
+  {
+    const { mgr, host } = mkStubMgr();
+    const { job: j1 } = mgr.start({ text: "first consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    await waitFor(() => host.ensureCalls.length === 1, 5000, "ensure in flight");
+    const { job: j2, queued } = mgr.start({ text: "second consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    assert.equal(queued, true);
+    host.ensureResolvers[0]({ sessionId: "sess_new1", resumed: false });
+    await waitFor(() => host.sent.length === 1, 5000, "first sent");
+    assert.equal(j2.status, "queued", "own-consent entry survives replacement");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 1);
+    completeTurn(host, "sess_new1");
+    await waitFor(() => host.ensureCalls.length === 2, 5000, "queued dispatched on completion");
+    assert.equal(host.ensureCalls[1].confirmNewSession, true);
+    host.ensureResolvers[1]({ sessionId: "sess_new2", resumed: false });
+    await waitFor(() => host.sent.length === 2, 5000, "second sent to its own chat");
+    assert.deepEqual(host.sent[1], ["sess_new2", "second consented"]);
+    completeTurn(host, "sess_new2");
+    await waitFor(() => j2.status === "succeeded", 5000, "second completes");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0);
+  }
+});
+
+// Dot round3 P2: replacement consent is bound to the idempotency
+// fingerprint — same key + changed consent conflicts on BOTH lookup paths;
+// an authorized retry under a NEW key starts a fresh job.
+test("idempotency: changed confirmNewSession conflicts, new-key retry starts", async () => {
+  const host = {
+    listeners: new Set(), sessions: new Map(),
+    pendingPermissions: new Map(), pendingUserInputs: new Map(),
+    ensureSession: async ({ resumeId }) => ({ sessionId: resumeId, resumed: true }),
+    send: async () => {},
+    levelFor: () => null, refreshLevels: async () => null,
+    stop: async () => {}, sweepInteractions: () => {}, setMode: async () => {},
+  };
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+  const payload = { text: "held send", sessionId: "sess_held", cwd: ROOT, mode: "plan" };
+  const { job: j1 } = mgr.start({ ...payload, requestId: "consent-key-1", confirmNewSession: false });
+  await sleep(50);
+  // lookup path (index.js) and start path both reject changed consent
+  assert.throws(
+    () => mgr.findByIdempotencyKey("consent-key-1", { ...payload, confirmNewSession: true }),
+    (e) => e.status === 409 && e.code === "IDEMPOTENCY_CONFLICT",
+  );
+  assert.throws(
+    () => mgr.start({ ...payload, requestId: "consent-key-1", confirmNewSession: true }),
+    (e) => e.status === 409 && e.code === "IDEMPOTENCY_CONFLICT",
+  );
+  // identical payload (consent omitted == false) still replays
+  assert.equal(mgr.findByIdempotencyKey("consent-key-1", payload).id, j1.id);
+  for (const fn of [...host.listeners]) {
+    fn({ method: "session/event", params: { sessionId: "sess_held", type: "turn.completed", payload: {} } });
+  }
+  await waitFor(() => j1.status === "succeeded", 5000, "first completes");
+  // authorized retry under a new key starts a different job
+  const { job: j2, replayed } = mgr.start({ ...payload, requestId: "consent-key-2", confirmNewSession: true });
+  assert.equal(replayed, false);
+  assert.notEqual(j2.id, j1.id);
+  await sleep(50);
+  for (const fn of [...host.listeners]) {
+    fn({ method: "session/event", params: { sessionId: "sess_held", type: "turn.completed", payload: {} } });
+  }
+  await waitFor(() => j2.status === "succeeded", 5000, "retry completes");
+});

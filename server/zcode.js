@@ -71,6 +71,13 @@ class Job {
     this.mode = opts.mode;
     this.resumeSessionId = opts.sessionId || null;
     this.sessionId = opts.sessionId || null; // first event updates it for new chats
+    // Dot round3 P2: the queue owner is preserved SEPARATELY from the
+    // (possibly replaced) session identity. A consented follow-up to a
+    // missing session runs under a NEW sessionId, but sends queued behind
+    // it were addressed to the OLD id — completion must settle/drain the
+    // old owner's FIFO, not the replacement's.
+    this.queueOwnerSessionId = opts.sessionId || null;
+    this.confirmNewSession = opts.confirmNewSession === true;
     this.text = opts.text;
     this.requestId = opts.requestId || null;
     // ZWUI-101: the explicit per-send choice, kept on the job so queued
@@ -132,7 +139,7 @@ function killTree(proc, signal) {
   }
 }
 
-function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments }) {
+function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments, confirmNewSession }) {
   return JSON.stringify({
     text: String(text || "").trim(),
     sessionId: sessionId || null,
@@ -141,6 +148,12 @@ function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel,
     model: model || null,
     reasoningLevel: reasoningLevel || null,
     attachments: (attachments || []).map(String).sort(),
+    // Dot round3 P2: replacement consent is part of the payload identity —
+    // confirming a missing-session send and retrying under the SAME key
+    // must conflict (409), never silently replay the unconfirmed held job;
+    // an authorized retry uses a new key. Normalized to a strict boolean
+    // so omitted/false/"true" all fingerprint identically.
+    confirmNewSession: confirmNewSession === true,
   });
 }
 
@@ -276,6 +289,69 @@ export class JobManager {
     }
   }
 
+  /** Dot round3 P2: a consented send replaced its missing session with a
+   *  new one. Sends queued under the OLD owner were addressed to that old
+   *  chat — they must not sit queued indefinitely (completion drains the
+   *  replacement id) and must not be forwarded into the new chat without
+   *  their OWN replacement consent. Unconsented entries settle visibly as
+   *  failed (terminal done event + realtime + queue snapshot); entries
+   *  carrying their own confirmNewSession stay queued under the old owner
+   *  and dispatchNext(owner) launches them on completion, where they
+   *  create their own replacement. Returns how many settled. */
+  settleReplacedQueue(ownerSessionId, replacementSessionId) {
+    if (!ownerSessionId || ownerSessionId === replacementSessionId) return 0;
+    const q = this.sessionQueues.get(ownerSessionId);
+    if (!q || !q.length) return 0;
+    const keep = [];
+    let settled = 0;
+    for (const entry of q) {
+      if (entry.opts?.confirmNewSession === true) {
+        keep.push(entry);
+        continue;
+      }
+      const job = entry.job;
+      if (TERMINAL.has(job.status)) continue;
+      job.error =
+        `Session ${ownerSessionId} no longer exists and was replaced by a new chat; ` +
+        "this queued message was not forwarded to the new chat. Resend it there if still wanted.";
+      job.setStatus("failed");
+      const done = {
+        kind: "done",
+        id: (job.lines[job.lines.length - 1]?.id || 0) + 1,
+        exitCode: null,
+        error: job.error,
+        sessionId: ownerSessionId,
+        replacementSessionId: replacementSessionId || null,
+        status: job.status,
+        timedOut: false,
+        cancelRequested: false,
+        killSignal: null,
+        code: "SESSION_REPLACED",
+      };
+      job.lines.push(done);
+      job.publish(done);
+      this.emitJob("job.done", job, { exitCode: null, code: "SESSION_REPLACED" });
+      setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
+      settled++;
+    }
+    if (keep.length) this.sessionQueues.set(ownerSessionId, keep);
+    else this.sessionQueues.delete(ownerSessionId);
+    if (settled) this.emitQueue(ownerSessionId);
+    return settled;
+  }
+
+  /** Terminal drain for BOTH identities: the replacement session's FIFO
+   *  and the preserved queue owner's (settling unconsented old entries,
+   *  dispatching consented ones under their own authorization). */
+  drainQueuesAfterTerminal(job) {
+    const owner = job.queueOwnerSessionId;
+    if (owner && owner !== job.sessionId) {
+      this.settleReplacedQueue(owner, job.sessionId);
+      this.dispatchNext(owner);
+    }
+    this.dispatchNext(job.sessionId);
+  }
+
   findByIdempotencyKey(requestId, payload) {
     if (!requestId) return null;
     const entry = this.byRequest.get(requestId);
@@ -294,7 +370,7 @@ export class JobManager {
 
   start({ text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession }) {
     // idempotent resubmission returns the original job (or rejects on conflict)
-    const fp = requestId ? requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments }) : null;
+    const fp = requestId ? requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments, confirmNewSession }) : null;
     if (requestId) {
       const existing = this.byRequest.get(requestId);
       if (existing) {
@@ -313,7 +389,7 @@ export class JobManager {
     if (!config.allowedModes.includes(mode)) {
       throw Object.assign(new Error(`Mode "${mode}" not allowed`), { status: 400 });
     }
-    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel });
+    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel, confirmNewSession });
     if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
     this.jobs.set(job.id, job);
     // ZWUI-101: a send while this session's turn is running is ACCEPTED
@@ -514,7 +590,7 @@ export class JobManager {
       // eviction policy must preserve reconciliation, not silently restore
       // false busy states.
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
-      this.dispatchNext(job.sessionId);
+      this.drainQueuesAfterTerminal(job);
     };
 
     const timer = setTimeout(() => {
@@ -596,7 +672,7 @@ export class JobManager {
         ...(job.resultType ? { resultType: job.resultType } : {}),
       });
       settled = true;
-      this.dispatchNext(job.sessionId);
+      this.drainQueuesAfterTerminal(job);
       clearTimeout(timeoutTimer);
       host?.listeners?.delete(listener);
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
@@ -729,6 +805,15 @@ export class JobManager {
       job.sessionId = sessionId;
       job.agent.sessionId = sessionId;
       this.bySession.set(sessionId, job);
+      // Dot round3 P2: the missing session was replaced — settle sends
+      // already queued under the old owner NOW (visibly, no forwarding
+      // without their own consent) instead of leaving them for a
+      // completion drain keyed by the replacement id. Sends arriving
+      // later still queue under the old owner (bySession keeps this job
+      // there until terminal) and drainQueuesAfterTerminal settles them.
+      if (job.queueOwnerSessionId && sessionId !== job.queueOwnerSessionId) {
+        this.settleReplacedQueue(job.queueOwnerSessionId, sessionId);
+      }
       // follow-ups may change the mode (the UI sends it with every message);
       // resume keeps the session's old mode, so reconcile before sending
       const stored = host.sessions.get(sessionId);
@@ -976,6 +1061,7 @@ export class JobManager {
     job.publish(done);
     this.emitJob("job.done", job, { exitCode: null });
     this.emitQueue(job.sessionId);
+    this.drainQueuesAfterTerminal(job);
     setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
   }
 

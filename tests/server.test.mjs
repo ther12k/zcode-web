@@ -2751,3 +2751,76 @@ describe("Dot round2 shell hardening", () => {
     }
   });
 });
+
+// Dot round3: consent-bound idempotency over HTTP + shell old-generation
+// callbacks filtered after restart.
+describe("Dot round3 consent idempotency + shell generation", () => {
+  it("same key + changed confirmNewSession = 409; new key retry starts", async () => {
+    const key = `consent-${randomUUID()}`;
+    const r1 = await chat({ text: "consent idem send", confirmNewSession: false }, { "x-request-id": key });
+    assert.equal(r1.status, 202);
+    const j1 = await r1.json();
+    const rConflict = await chat({ text: "consent idem send", confirmNewSession: true }, { "x-request-id": key });
+    assert.equal(rConflict.status, 409, "changed consent must not replay the unconfirmed job");
+    assert.equal((await rConflict.json()).code, "IDEMPOTENCY_CONFLICT");
+    const rReplay = await chat({ text: "consent idem send" }, { "x-request-id": key });
+    assert.equal(rReplay.status, 200);
+    const jReplay = await rReplay.json();
+    assert.equal(jReplay.replayed, true);
+    assert.equal(jReplay.jobId, j1.jobId);
+    const rRetry = await chat(
+      { text: "consent idem send", confirmNewSession: true },
+      { "x-request-id": `${key}-retry` },
+    );
+    assert.equal(rRetry.status, 202);
+    const jRetry = await rRetry.json();
+    assert.notEqual(jRetry.jobId, j1.jobId);
+    await collectSse(j1.jobId);
+    await collectSse(jRetry.jobId);
+  });
+
+  it("shell: late output/error from old generation dropped after restart", async () => {
+    const { ShellManager } = await import("../server/shell.js");
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const procs = [];
+    const spawnImpl = () => {
+      const proc = new EventEmitter();
+      proc.pid = 1000 + procs.length;
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.stdio = [proc.stdin, proc.stdout, proc.stderr, new PassThrough()];
+      proc.kill = () => {};
+      procs.push(proc);
+      return proc;
+    };
+    const mgr = new ShellManager({ auditDir: null, spawnImpl });
+    try {
+      const view = mgr.create(tmpdir(), {});
+      const shell = mgr.get(view.id);
+      procs[0].stdout.write("old-gen-output\n");
+      await new Promise((r) => setTimeout(r, 30));
+      mgr.restart(view.id);
+      assert.equal(procs.length, 2);
+      procs[1].stdout.write("new-gen-output\n");
+      await new Promise((r) => setTimeout(r, 30));
+      // late callbacks from the OLD helper, after restart cleared scrollback
+      procs[0].stdout.write("LATE-OLD-STDOUT\n");
+      procs[0].stderr.write("LATE-OLD-STDERR\n");
+      procs[0].emit("error", new Error("late old helper error"));
+      await new Promise((r) => setTimeout(r, 30));
+      const replay = mgr.replay(shell, 0)
+        .map((c) => Buffer.from(c.data, "base64").toString())
+        .join("");
+      assert.ok(replay.includes("new-gen-output"), "new generation output retained");
+      assert.ok(!replay.includes("LATE-OLD"), "old generation output filtered");
+      assert.ok(!replay.includes("old-gen-output"), "restart cleared scrollback");
+      assert.equal(shell.status, "running", "late old error must not finalize new shell");
+      assert.equal(shell.exitReason, null);
+      mgr.kill(view.id);
+    } finally {
+      clearInterval(mgr.reaper);
+    }
+  });
+});
