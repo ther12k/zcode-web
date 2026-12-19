@@ -28,6 +28,19 @@ describe("tool detail friendly view", () => {
     ]);
   });
 
+  it("includes raw output in friendly rows", () => {
+    const parsed = parseToolDetail('{"command":"ls","output":"a.txt\\nb.txt","stderr":"warn"}');
+    expect(friendlyToolRows(parsed)).toContainEqual({ label: "Output", value: "a.txt\nb.txt", depth: 0 });
+    expect(friendlyToolRows(parsed)).toContainEqual({ label: "Error output", value: "warn", depth: 0 });
+  });
+
+  it("caps unbounded friendly rows", () => {
+    const big = { items: Array.from({ length: 500 }, (_, i) => ({ n: i })) };
+    const rows = friendlyToolRows(big);
+    expect(rows.length).toBeLessThanOrEqual(201);
+    expect(rows[rows.length - 1].value).toContain("Truncated");
+  });
+
   it("keeps plain command text as the summary", () => {
     expect(toolDetailSummary("set -eu\ncommand -v gh")).toBe("set -eu");
     expect(parseToolDetail("set -eu")).toBeNull();

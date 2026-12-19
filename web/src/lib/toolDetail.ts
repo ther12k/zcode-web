@@ -33,7 +33,9 @@ function parsePartialToolObject(raw: string): Record<string, unknown> | null {
   if (!raw.startsWith("{")) return null;
   const record: Record<string, unknown> = {};
   const field = /"([^"\\]+)"\s*:\s*("(?:\\.|[^"\\])*(?:"|$)|-?\d+(?:\.\d+)?|true|false|null)/g;
+  let scanned = 0;
   for (const match of raw.matchAll(field)) {
+    if (++scanned > 100) break;
     const [, key, token] = match;
     if (token.startsWith('"')) record[key] = unescapePartialString(token);
     else if (token === "true") record[key] = true;
@@ -108,6 +110,10 @@ const LABELS: Record<string, string> = {
   agentId: "Agent",
   url: "URL",
   id: "ID",
+  output: "Output",
+  result: "Result",
+  stdout: "Output",
+  stderr: "Error output",
 };
 
 export function humanizeToolLabel(key: string): string {
@@ -126,7 +132,15 @@ function friendlyValue(value: unknown): string {
   return clean(value);
 }
 
+const MAX_FRIENDLY_ROWS = 200;
+const MAX_FRIENDLY_DEPTH = 6;
+
 function flatten(value: unknown, label: string, depth: number, rows: FriendlyToolRow[]) {
+  if (rows.length >= MAX_FRIENDLY_ROWS) return;
+  if (depth > MAX_FRIENDLY_DEPTH) {
+    rows.push({ label, value: "… (truncated, see raw JSON)", depth });
+    return;
+  }
   if (Array.isArray(value)) {
     if (!value.length) {
       rows.push({ label, value: "No items", depth });
@@ -158,5 +172,8 @@ function flatten(value: unknown, label: string, depth: number, rows: FriendlyToo
 export function friendlyToolRows(value: unknown): FriendlyToolRow[] {
   const rows: FriendlyToolRow[] = [];
   flatten(value, "", 0, rows);
+  if (rows.length >= MAX_FRIENDLY_ROWS) {
+    rows.push({ label: "…", value: "Truncated — full detail behind the raw JSON toggle", depth: 0 });
+  }
   return rows;
 }

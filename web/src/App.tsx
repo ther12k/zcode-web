@@ -244,11 +244,26 @@ export function App() {
   // "Desktop site" mode (or a tab from before an update) — the mobile shell
   // cannot apply there. Say so once, instead of leaving a zoomed-out desktop.
   useEffect(() => {
-    const coarse = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
-    const phone = /Android|iPhone/.test(navigator.userAgent);
-    if (coarse && phone && window.innerWidth >= 900 && window.innerWidth <= 1180) {
-      notify("Zoomed-out view — turn off Chrome's ⋮ 'Desktop site' and reload for the mobile layout.", "error");
-    }
+    // Re-check on resize/orientation change too: rotating or toggling
+    // "Desktop site" after load must not leave a blank/zoomed shell.
+    // Notify once per entry into the bad range, reset when it clears.
+    let warned = false;
+    const check = () => {
+      const coarse = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
+      const phone = /Android|iPhone/.test(navigator.userAgent);
+      const bad = coarse && phone && window.innerWidth >= 900 && window.innerWidth <= 1180;
+      if (bad && !warned) {
+        warned = true;
+        notify("Zoomed-out view — turn off Chrome's ⋮ 'Desktop site' and reload for the mobile layout.", "error");
+      } else if (!bad) warned = false;
+    };
+    check();
+    window.addEventListener("resize", check);
+    window.addEventListener("orientationchange", check);
+    return () => {
+      window.removeEventListener("resize", check);
+      window.removeEventListener("orientationchange", check);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

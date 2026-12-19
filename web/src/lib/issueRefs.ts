@@ -129,7 +129,10 @@ export function linkifyIssueRefsHtml(sanitizedHtml: string, opts: ScanOptions): 
   } catch {
     return sanitizedHtml;
   }
+  if (!doc.body) return sanitizedHtml;
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  // Snapshot targets first: replacing nodes while walking a live tree
+  // would skip siblings.
   const targets: Text[] = [];
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const parent = (node as Text).parentElement;

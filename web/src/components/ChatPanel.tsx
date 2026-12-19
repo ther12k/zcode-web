@@ -1993,7 +1993,7 @@ export function ChatPanel({
                     <div className="model-picker-results" id="model-options" role="menu" aria-label="Available models">
                       {modelsLoading && !models.length && <div className="model-picker-state"><LoaderCircle size={15} className="spin" />Loading models…</div>}
                       {!modelsLoading && !modelError && !models.length && <div className="model-picker-state">No configured models found.</div>}
-                      {!modelsLoading && !pickerModels.length && models.length > 0 && <div className="model-picker-state">No models match “{modelQuery}”.<button type="button" onClick={() => setModelQuery("")}>Clear search</button></div>}
+                      {!modelsLoading && !pickerModels.length && models.length > 0 && <div className="model-picker-state">No models match “{modelQuery}”.<button type="button" onClick={() => { setModelQuery(""); modelSearchInput.current?.focus(); }}>Clear search</button></div>}
                       {recentVisibleModels.length > 0 && (
                         <div className="model-provider-group model-recent-group">
                           <div className="model-section-label">RECENT <span>{recentVisibleModels.length}</span></div>
