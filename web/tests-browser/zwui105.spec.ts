@@ -65,7 +65,11 @@ async function open(page: Page, sid: string, dir: string) {
 
 async function openShell(page: Page) {
   const drawer = page.locator(".project-shell");
-  if (!(await drawer.isVisible().catch(() => false))) {
+  // after reload the drawer may already be open (per-project pref) while
+  // its lazy chunk is still loading — wait before toggling, or the menu
+  // click would close it
+  const alreadyOpen = await drawer.waitFor({ state: "visible", timeout: 3_000 }).then(() => true).catch(() => false);
+  if (!alreadyOpen) {
     await page.getByRole("button", { name: /^View/ }).click();
     await page.getByRole("menuitemcheckbox", { name: /Project shell/ }).click();
   }
