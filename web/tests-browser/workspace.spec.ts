@@ -1709,6 +1709,9 @@ test.describe("agent bridge engine (Path 2)", () => {
         E2E_PORT: String(AGENT_PORT),
         ZCODE_BRIDGE_ENGINE: "agent",
         ZCODE_CLI_ENTRY: j(repoRoot, "tests", "fixtures", "fake-agent-server.mjs"),
+        // CI has no desktop install / staged bundle — point the agent
+        // engine at the fixture builtin provider config
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: j(repoRoot, "tests", "fixtures", "zcode-builtin-reasoning.json"),
         FAKE_SCENARIO_FILE: scenarioFile,
       },
       stdio: ["ignore", "pipe", "pipe"],
