@@ -4,6 +4,59 @@ import type { TodoItem } from "../api/client";
 
 export type TodoSummary = { done: number; total: number; inProgress: number; label: string };
 
+/** Todo snapshot bound to the session it was loaded for (Dot R1 P2): a
+ *  snapshot is only visible while that session is active, so switching
+ *  sessions (or a delayed/failed load, or no session) can never show the
+ *  previous session's todos. */
+export type TodoSnapshot = { sessionId: string; todos: TodoItem[] };
+
+export function bindTodoSnapshot(
+  activeSessionId: string | null | undefined,
+  detailSessionId: string | null | undefined,
+  todos: TodoItem[] | null | undefined,
+): TodoSnapshot | null {
+  if (!activeSessionId || !detailSessionId || activeSessionId !== detailSessionId) return null;
+  return { sessionId: detailSessionId, todos: todos ?? [] };
+}
+
+export function visibleTodos(
+  snapshot: TodoSnapshot | null | undefined,
+  activeSessionId: string | null | undefined,
+): TodoItem[] {
+  if (!snapshot || !activeSessionId || snapshot.sessionId !== activeSessionId) return [];
+  return snapshot.todos;
+}
+
+/** Expanded-todo state is likewise per-session: open only for its session. */
+export function todosExpandedFor(openFor: string | null, activeSessionId: string | null | undefined): boolean {
+  return !!activeSessionId && openFor === activeSessionId;
+}
+
+/** Poll sequencing guard (Dot R1 P3): begin() returns null while a poll
+ *  is in flight (no overlap); a completion only applies if it is still
+ *  the latest sequence, so reversed-order responses cannot overwrite. */
+export class LatestPoll {
+  private seq = 0;
+  private inFlight = 0;
+  begin(): number | null {
+    if (this.inFlight !== 0) return null;
+    this.seq += 1;
+    this.inFlight = this.seq;
+    return this.seq;
+  }
+  /** Force a new sequence (e.g. cwd changed): older completions go stale. */
+  supersede(): void {
+    this.seq += 1;
+    this.inFlight = 0;
+  }
+  isCurrent(seq: number): boolean {
+    return seq === this.seq;
+  }
+  finish(seq: number): void {
+    if (this.inFlight === seq) this.inFlight = 0;
+  }
+}
+
 export function todoSummary(todos: TodoItem[] | null | undefined): TodoSummary | null {
   if (!todos || todos.length === 0) return null;
   const done = todos.filter((t) => t.status === "completed").length;
@@ -46,7 +99,9 @@ export function dayBucket(updatedAt: number, now: number): "Today" | "Yesterday"
   const startOfDay = (t: number) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
   const today = startOfDay(now);
   if (updatedAt >= today) return "Today";
-  if (updatedAt >= today - 86_400_000) return "Yesterday";
+  // calendar yesterday, not today-24h: DST days are 23h/25h long
+  const y = new Date(today); y.setDate(y.getDate() - 1);
+  if (updatedAt >= y.getTime()) return "Yesterday";
   return "Earlier";
 }
 

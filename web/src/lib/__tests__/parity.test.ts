@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeAgentsSummary, changedSummary, dayBucket, groupByDay, todoSummary } from "../parity";
+import { activeAgentsSummary, bindTodoSnapshot, changedSummary, dayBucket, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
 
 describe("ZWUI-106 parity summaries", () => {
   it("todo chip label mirrors desktop In progress x/y", () => {
@@ -35,5 +35,61 @@ describe("ZWUI-106 parity summaries", () => {
       { updatedAt: now }, { updatedAt: now - 90_000_000 }, { updatedAt: now - 200_000_000 },
     ], now);
     expect(groups.map((g) => g.bucket)).toEqual(["Today", "Yesterday", "Earlier"]);
+  });
+
+  it("todo snapshot+expanded bind to the active session (switch/delayed/failed/no-session)", () => {
+    const todosA = [{ content: "a", status: "in_progress", priority: "high" }];
+    const snapA = bindTodoSnapshot("sess-a", "sess-a", todosA);
+    expect(visibleTodos(snapA, "sess-a")).toEqual(todosA);
+    // switch: previous snapshot invisible, expanded state does not carry
+    expect(visibleTodos(snapA, "sess-b")).toEqual([]);
+    expect(todosExpandedFor("sess-a", "sess-b")).toBe(false);
+    expect(todosExpandedFor("sess-a", "sess-a")).toBe(true);
+    // delayed response for the old session cannot bind to the new one
+    expect(bindTodoSnapshot("sess-b", "sess-a", todosA)).toBeNull();
+    // failed load / no session: nothing binds, nothing visible
+    expect(bindTodoSnapshot(null, "sess-a", todosA)).toBeNull();
+    expect(bindTodoSnapshot("sess-a", null, todosA)).toBeNull();
+    expect(visibleTodos(snapA, null)).toEqual([]);
+    expect(todosExpandedFor("sess-a", null)).toBe(false);
+    expect(bindTodoSnapshot("sess-a", "sess-a", null)).toEqual({ sessionId: "sess-a", todos: [] });
+  });
+
+  it("yesterday is a calendar day across both DST transitions", () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      // spring forward 2026-03-08 (23h day): Mar 7 23:30 EST is Earlier
+      // when "now" is Mar 9 — today-24h would wrongly call it Yesterday
+      const springNow = new Date("2026-03-09T12:00:00").getTime();
+      expect(dayBucket(new Date("2026-03-08T12:00:00").getTime(), springNow)).toBe("Yesterday");
+      expect(dayBucket(new Date("2026-03-07T23:30:00").getTime(), springNow)).toBe("Earlier");
+      // fall back 2026-11-01 (25h day): Nov 1 00:30 EDT is Yesterday when
+      // "now" is Nov 2 — today-24h would wrongly call it Earlier
+      const fallNow = new Date("2026-11-02T12:00:00").getTime();
+      expect(dayBucket(new Date("2026-11-01T00:30:00").getTime(), fallNow)).toBe("Yesterday");
+      expect(dayBucket(new Date("2026-10-31T23:30:00").getTime(), fallNow)).toBe("Earlier");
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ; else process.env.TZ = prevTz;
+    }
+  });
+
+  it("git poll sequence: no overlap, reversed-order completion dropped", () => {
+    const poll = new LatestPoll();
+    const first = poll.begin();
+    expect(first).not.toBeNull();
+    expect(poll.begin()).toBeNull(); // in flight: no overlap
+    poll.finish(first!);
+    const second = poll.begin();
+    expect(second).not.toBeNull();
+    // reversed order: newer completes first and applies, older is stale
+    expect(poll.isCurrent(second!)).toBe(true);
+    expect(poll.isCurrent(first!)).toBe(false);
+    poll.finish(second!);
+    // supersede (cwd switch) stales an in-flight completion
+    const third = poll.begin();
+    poll.supersede();
+    expect(poll.isCurrent(third!)).toBe(false);
+    expect(poll.begin()).not.toBeNull();
   });
 });

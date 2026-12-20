@@ -18,7 +18,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
-import { activeAgentsSummary, changedSummary, todoSummary } from "../lib/parity";
+import { activeAgentsSummary, bindTodoSnapshot, changedSummary, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
@@ -179,25 +179,39 @@ export function ChatPanel({
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
   // right rail) — running vs finished chips, polled while visible
   const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
-  // ZWUI-106 desktop parity strip data — session-store todos + git status
-  const [todos, setTodos] = useState<TodoItem[]>([]);
-  const [todosOpen, setTodosOpen] = useState(false);
+  // ZWUI-106 desktop parity strip data — session-store todos + git status.
+  // Dot R1 P2: the todo snapshot AND its expanded state are bound to the
+  // active session; a switch/delayed/failed/no-session state shows nothing
+  // from the previous session.
+  const [todoSnapshot, setTodoSnapshot] = useState<TodoSnapshot | null>(null);
+  const [todosOpenFor, setTodosOpenFor] = useState<string | null>(null);
+  const todos = visibleTodos(todoSnapshot, sessionId);
+  const todosOpen = todosExpandedFor(todosOpenFor, sessionId);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
   const [changed, setChanged] = useState<{ entries: { status: string; path: string }[]; stats: { insertions: number; deletions: number } | null } | null>(null);
+  const gitPollRef = useRef(new LatestPoll());
   // ZWUI-106: changed-files chip data (read-only git status; hidden when
-  // the git API is disabled or the tree is clean — never fabricated)
+  // the git API is disabled or the tree is clean — never fabricated).
+  // Dot R1 P3: sequenced polls — no overlap, stale completions dropped.
   useEffect(() => {
-    let alive = true;
+    const poll = gitPollRef.current;
+    poll.supersede();
+    setChanged(null);
     const load = () => {
       if (document.visibilityState !== "visible") return;
+      const seq = poll.begin();
+      if (seq == null) return; // previous poll still in flight
       const token = localStorage.getItem("zcode-web-token") || "";
       void fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
         .then(async (r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-        .then((j) => { if (alive) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
-        .catch(() => { if (alive) setChanged(null); });
+        .then((j) => { if (poll.isCurrent(seq)) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
+        .catch(() => { if (poll.isCurrent(seq)) setChanged(null); })
+        .finally(() => poll.finish(seq));
     };
     load();
     const timer = setInterval(load, 15000);
-    return () => { alive = false; clearInterval(timer); };
+    return () => { poll.supersede(); clearInterval(timer); };
   }, [cwd, sessionId]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
@@ -273,7 +287,8 @@ export function ChatPanel({
     setContextTokens(d.contextTokens ?? null);
     setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
-    setWorkedMs(d.workedMs ?? 0); setTodos(d.todos ?? []);
+    setWorkedMs(d.workedMs ?? 0);
+    setTodoSnapshot(bindTodoSnapshot(activeSessionRef.current, d.session?.id, d.todos));
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
@@ -299,7 +314,11 @@ export function ChatPanel({
     });
     setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
-    if (d.workedMs != null) setWorkedMs(d.workedMs); if (d.todos) setTodos(d.todos);
+    if (d.workedMs != null) setWorkedMs(d.workedMs);
+    if (d.todos) {
+      const bound = bindTodoSnapshot(activeSessionRef.current, d.session?.id, d.todos);
+      if (bound) setTodoSnapshot(bound); // delayed old-session page never overwrites
+    }
     if (d.tokensTotal != null) setSessionTokensTotal(d.tokensTotal);
     if (d.contextTokens != null) setContextTokens(d.contextTokens);
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
@@ -310,6 +329,8 @@ export function ChatPanel({
   useEffect(() => {
     let alive = true;
     sessionEpochRef.current += 1;
+    // Dot R1 P2: previous session's todos/expanded never carry over
+    setTodoSnapshot(null); setTodosOpenFor(null);
     if (!sessionId) { setHistory({ turns: [], total: 0, hasMore: false }); setHistoryLoading(false); setExternalActive(false); return; }
     // selecting a session: clear the previous view, show a loader until the
     // transcript arrives, and re-arm follow-mode (the reader may have scrolled
@@ -319,7 +340,7 @@ export function ChatPanel({
     setHistoryLoading(true);
     void client.session(sessionId, HISTORY_PAGE, 0)
       .then((d) => { if (alive) applySessionPage(d); })
-      .catch((e) => { if (alive) onNotify(e instanceof ApiError ? e.message : String(e), "error"); })
+      .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });
     return () => { alive = false; };
   }, [sessionId, client, onNotify, reloadKey, applySessionPage]);
@@ -1951,7 +1972,7 @@ export function ChatPanel({
             {todo && (
               <button type="button" className="parity-chip" aria-expanded={todosOpen}
                 title="Todo progress from the session store — click for the list"
-                onClick={() => setTodosOpen((v) => !v)}>
+                onClick={() => setTodosOpenFor((cur) => (cur === sessionId ? null : sessionId))}>
                 <CheckCheck size={12} /><span>{todo.label}</span><ChevronDown size={11} />
               </button>
             )}

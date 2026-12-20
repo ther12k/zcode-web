@@ -2,7 +2,7 @@
 // (server/index.js) with the fake CLI. No network, no model, no real DB
 // writes — the server runs on a synthetic workspace.
 
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
@@ -374,6 +374,31 @@ describe("ZWUI-048: file API routes (exact list route before the read catch-all)
     assert.equal(ok.status, 200);
     const j = await ok.json();
     assert.equal(j.enabled, true);
+  });
+});
+
+describe("ZWUI-106: /api/git/status real numstat (staged + unstaged)", () => {
+  it("reports exact tracked insertions/deletions from a real repo", async () => {
+    const repo = join(ws, "gitproj");
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    git("init", "-q");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    writeFileSync(join(repo, "a.txt"), "one\ntwo\nthree\n");
+    git("add", "a.txt");
+    git("commit", "-qm", "init");
+    // staged: +2 -1 ; then unstaged on top: +1 -0 ; untracked: no numstat
+    writeFileSync(join(repo, "a.txt"), "one\nTWO\nthree\nfour\n");
+    git("add", "a.txt");
+    writeFileSync(join(repo, "a.txt"), "one\nTWO\nthree\nfour\nfive\n");
+    writeFileSync(join(repo, "new.txt"), "untracked\n");
+    const r = await fetch(`${BASE}/api/git/status?cwd=${encodeURIComponent(repo)}`, { headers: auth });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.deepEqual(j.stats, { insertions: 3, deletions: 1 });
+    assert.ok(j.entries.some((e) => e.path === "a.txt"), "tracked change listed");
+    assert.ok(j.entries.some((e) => e.path === "new.txt"), "untracked listed as file only");
   });
 });
 
