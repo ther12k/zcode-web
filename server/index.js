@@ -1747,12 +1747,26 @@ async function handleApi(req, res, url) {
     const upDir = uploadsDir();
     const missing = (card.attachments || []).filter((a) => !resolve(String(a)).startsWith(upDir + sep) || !existsSync(resolve(String(a))));
     if (missing.length) {
-      return sendJson(res, 400, { error: "attachment no longer available — reattach the file(s) and resend", code: "ATTACHMENT_MISSING", rejected: missing });
+      // Dot round6 P2: rejection surfaces on the card (broadcast to all
+      // viewers), draft/card retained, NO job started pre-accept.
+      const msg = "attachment no longer available — reattach the file(s) and resend";
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", msg);
+      return sendJson(res, 400, { error: msg, code: "ATTACHMENT_MISSING", rejected: missing, card: kept });
     }
     const modelEntry = card.model ? listModels({ withKeys: true }).find((m) => m.ref === card.model) || null : null;
     if (card.model && !modelEntry) return sendJson(res, 400, { error: `model "${card.model}" is not available on this host`, code: "BAD_MODEL" });
+    // Dot round6 P2: retry cwd is bound to the CANONICAL directory of
+    // the server-resolved replacement session, never client-supplied.
+    // A client cwd that disagrees fails pre-dispatch, card retained.
+    let canonical = card.cwd;
+    try { const repl = card.replacementSessionId ? store.get(card.replacementSessionId) : null; if (repl?.directory) canonical = repl.directory; } catch {}
     let cwd;
-    try { cwd = safeCwd(body.cwd || card.cwd); } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+    try { cwd = safeCwd(canonical); } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+    if (body.cwd && realpathOf(resolve(String(body.cwd))) !== realpathOf(cwd)) {
+      const msg = "retry cwd does not match the replacement session directory";
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", msg);
+      return sendJson(res, 409, { error: msg, code: "SESSION_CONTEXT_MISMATCH", canonicalDirectory: cwd, card: kept });
+    }
     try {
       const r = jobs.retryFailedQueued(failedRetryMatch[1], {
         cwd, mode: card.mode, model: modelEntry?.ref || null,

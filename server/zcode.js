@@ -270,6 +270,19 @@ export class JobManager {
     return false;
   }
 
+  /** Dot round6 P2: a pre-accept retry rejection (missing attachment,
+   *  cwd mismatch) is recorded ON the card and broadcast — never a
+   *  silent no-op; no retry job is started and the card is retained. */
+  noteFailedCardRejection(jobId, status, error) {
+    const card = this.findFailedCard(jobId);
+    if (!card) return null;
+    card.retryJobId = null;
+    card.retryStatus = status;
+    card.retryError = error;
+    this.emitQueue(card.sessionId);
+    return { ...card };
+  }
+
   findFailedCard(jobId) {
     for (const cards of this.failedQueued.values()) {
       const card = cards.find((c) => c.jobId === jobId);

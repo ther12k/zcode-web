@@ -1111,3 +1111,16 @@ test("round5: cache-filled unknown mode forces setMode; retry idempotent + card 
   r3.job.setStatus("succeeded");
   assert.equal(mgr2.failedForSession("sess_old_r5").length, 0, "succeeded retry clears card");
 });
+
+// Dot round6 P2: pre-accept retry rejection recorded on card, retained,
+// no retry job identity; retry cwd binding is server-side (index.js).
+test("round6: noteFailedCardRejection surfaces error, card retained, no job", async () => {
+  const mgr = newManager();
+  mgr.failedQueued.set("sess_old_r6", [{ jobId: "job-r6", sessionId: "sess_old_r6", replacementSessionId: "sess_new_r6", text: "x", attachments: ["/gone.png"], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 }]);
+  const kept = mgr.noteFailedCardRejection("job-r6", "rejected", "attachment no longer available — reattach the file(s) and resend");
+  assert.equal(kept.retryStatus, "rejected");
+  assert.match(kept.retryError, /reattach/);
+  assert.equal(kept.retryJobId, null, "no job started pre-accept");
+  assert.equal(mgr.failedForSession("sess_old_r6").length, 1, "card retained");
+  assert.equal(mgr.noteFailedCardRejection("nope", "rejected", "x"), null);
+});

@@ -126,3 +126,40 @@ test("failed card retry: disabled in flight, attachments preserved, retained on 
   expect(retryPosts).toBe(1);
   await page.screenshot({ path: "/tmp/zwui106-retry-retained.png" });
 });
+
+// Dot round6 P2: ATTACHMENT_MISSING pre-accept rejection surfaces on the
+// card, composer draft kept, card retained for another decision.
+test("failed card retry rejection surfaces error, draft kept (Dot round6)", async ({ page }) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdirSync } = await import("node:fs");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const dbDir = join(root, ".e2e-home", "cli", "db");
+  mkdirSync(dbDir, { recursive: true });
+  const wsRoot = join(root, ".e2e-ws");
+  const sid = "sess_replaced_reject_000000000000000000000";
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
+    CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
+    CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
+  db.exec(`DELETE FROM session WHERE id = '${sid}'`);
+  db.prepare("INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)").run(sid, "Reject probe", wsRoot, 1, Date.now());
+  db.close();
+  const failedJobId = "123e4567-e89b-12d3-a456-426614174003";
+  await page.route(`**/api/sessions/${sid}/queue`, async (route) => {
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ sessionId: sid, activeJobId: null, queue: [], failedQueue: [{ jobId: failedJobId, sessionId: sid, replacementSessionId: "sess_replacement_probe", code: "SESSION_REPLACED", text: "retry with gone file", model: null, mode: "plan", reasoningLevel: null, attachments: ["/uploads/gone.png"], error: "not forwarded", createdAt: Date.now(), failedAt: Date.now() }] }) });
+  });
+  await page.route(`**/api/jobs/${failedJobId}/failed-queued/retry`, async (route) => {
+    await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "attachment no longer available — reattach the file(s) and resend", code: "ATTACHMENT_MISSING" }) });
+  });
+  await page.goto("/");
+  await page.evaluate((t) => localStorage.setItem("zcode-web-token", t), TOKEN);
+  await page.goto("/w/" + encodeURIComponent(wsRoot) + "/s/" + sid);
+  const cardEl = page.locator(".failed-prompt-card", { hasText: "retry with gone file" });
+  await expect(cardEl).toBeVisible({ timeout: 8000 });
+  await page.locator(".composer textarea").fill("my draft stays");
+  await cardEl.getByRole("button", { name: /Retry failed queued message in the new chat/ }).click();
+  await expect(cardEl).toContainText("reattach the file(s)", { timeout: 8000 });
+  await expect(page.locator(".composer textarea")).toHaveValue("my draft stays");
+  await expect(cardEl).toBeVisible();
+  await page.screenshot({ path: "/tmp/zwui106-retry-rejected.png" });
+});

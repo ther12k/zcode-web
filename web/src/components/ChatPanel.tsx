@@ -2019,7 +2019,13 @@ export function ChatPanel({
                               else if (st.status === "succeeded") setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
                               break;
                             }
-                          }).catch(() => { /* card stays for another decision */ })
+                          }).catch((e: unknown) => {
+                            // Dot round6 P2: pre-accept rejection (e.g.
+                            // ATTACHMENT_MISSING) surfaces ON the card;
+                            // composer draft untouched, card retained.
+                            const msg = e instanceof Error ? e.message : "retry rejected";
+                            setFailedQueue((all) => all.map((x) => x.jobId === f.jobId ? { ...x, retryJobId: null, retryStatus: "rejected", retryError: msg } : x));
+                          })
                             .finally(() => setRetryingFailed((all) => { const n = new Set(all); n.delete(f.jobId); return n; }));
                         }}>{retryingFailed.has(f.jobId) || f.retryJobId ? "Retrying…" : "Retry in new chat"}</button>
                     )}
