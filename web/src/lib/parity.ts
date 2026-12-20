@@ -57,6 +57,35 @@ export class LatestPoll {
   }
 }
 
+/** Git-status poll bound (Dot R2 P3): a hung fetch must not wedge
+ *  LatestPoll in-flight forever — abort after this long (under the 15s
+ *  poll interval) so the next tick can begin and recover. */
+export const GIT_POLL_TIMEOUT_MS = 10_000;
+
+/** fetch with a bounded lifetime: rejects via AbortController once
+ *  `timeoutMs` elapses, or immediately when `externalSignal` aborts
+ *  (effect cleanup / session switch). Timer and listener are always
+ *  released, so a completed request is never aborted late. */
+export async function fetchBounded(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal?.aborted) controller.abort(externalSignal.reason);
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
 export function todoSummary(todos: TodoItem[] | null | undefined): TodoSummary | null {
   if (!todos || todos.length === 0) return null;
   const done = todos.filter((t) => t.status === "completed").length;
