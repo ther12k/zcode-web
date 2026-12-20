@@ -62,10 +62,33 @@ export class LatestPoll {
  *  poll interval) so the next tick can begin and recover. */
 export const GIT_POLL_TIMEOUT_MS = 10_000;
 
+/** Run `run` under one AbortController bounded by `timeoutMs` (total,
+ *  from start) and by `externalSignal` (effect cleanup / session
+ *  switch). Timer and listener are released only once `run` settles,
+ *  so whatever `run` still awaits stays abortable until it finishes. */
+async function withBoundedSignal<T>(
+  timeoutMs: number,
+  externalSignal: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal?.aborted) controller.abort(externalSignal.reason);
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
 /** fetch with a bounded lifetime: rejects via AbortController once
- *  `timeoutMs` elapses, or immediately when `externalSignal` aborts
- *  (effect cleanup / session switch). Timer and listener are always
- *  released, so a completed request is never aborted late. */
+ *  `timeoutMs` elapses, or immediately when `externalSignal` aborts.
+ *  NOTE: the bound ends when the Response (headers) arrives — body
+ *  consumption after that is NOT covered. Use fetchBoundedJson when
+ *  the body must stay inside the deadline. */
 export async function fetchBounded(
   fetchFn: typeof fetch,
   url: string,
@@ -73,17 +96,33 @@ export async function fetchBounded(
   timeoutMs: number,
   externalSignal?: AbortSignal,
 ): Promise<Response> {
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort(externalSignal?.reason);
-  if (externalSignal?.aborted) controller.abort(externalSignal.reason);
-  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener("abort", onExternalAbort);
-  }
+  return withBoundedSignal(timeoutMs, externalSignal, (signal) =>
+    fetchFn(url, { ...init, signal }));
+}
+
+/** fetch + JSON body consumption under ONE bound (Dot PR66 P3): the
+ *  deadline and the parent abort stay live through `res.json()`, so a
+ *  response whose headers arrive promptly but whose body then stalls
+ *  still aborts at `timeoutMs` (total, not per-phase) instead of
+ *  wedging the caller — e.g. LatestPoll in-flight — forever. Timer
+ *  and listener are released on every settle path (success, HTTP
+ *  error, parse error, abort), so a completed request is never
+ *  aborted late. Throws Error(status) on a non-OK response. */
+export async function fetchBoundedJson<T>(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<T> {
+  return withBoundedSignal(timeoutMs, externalSignal, async (signal) => {
+    const res = await fetchFn(url, { ...init, signal });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      throw new Error(String(res.status));
+    }
+    return (await res.json()) as T;
+  });
 }
 
 export function todoSummary(todos: TodoItem[] | null | undefined): TodoSummary | null {
