@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { JobManager, cliStatus, cliRuntimeStatus, config, uploadsDir } from "./zcode.js";
+import { JobManager, cliStatus, cliRuntimeStatus, config, uploadsDir, retryTargetDirectory } from "./zcode.js";
 import { readSettings, writeSettings, regenerateAgentProviderConfig } from "./settings.mjs";
 import { resolveBuiltinProviderPath } from "./agent-host.mjs";
 import { ContentSearchIndex, renameSession } from "./sessions.js";
@@ -1744,6 +1744,10 @@ async function handleApi(req, res, url) {
     try { body = JSON.parse(await readBody(req) || "{}"); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
     const card = jobs.findFailedCard(failedRetryMatch[1]);
     if (!card) return sendJson(res, 404, { error: "failed queued card not found" });
+    // Dot round7 P2: replay an active attempt BEFORE validation — a
+    // second viewer's request can neither clear it nor dispatch twice.
+    const active = jobs.activeRetryFor(failedRetryMatch[1]);
+    if (active) return sendJson(res, 200, { jobId: active.job.id, sessionId: active.job.sessionId, status: active.job.status, queued: active.job.status === "queued", replayed: true, card: active.card });
     const upDir = uploadsDir();
     const missing = (card.attachments || []).filter((a) => !resolve(String(a)).startsWith(upDir + sep) || !existsSync(resolve(String(a))));
     if (missing.length) {
@@ -1758,8 +1762,11 @@ async function handleApi(req, res, url) {
     // Dot round6 P2: retry cwd is bound to the CANONICAL directory of
     // the server-resolved replacement session, never client-supplied.
     // A client cwd that disagrees fails pre-dispatch, card retained.
-    let canonical = card.cwd;
-    try { const repl = card.replacementSessionId ? store.get(card.replacementSessionId) : null; if (repl?.directory) canonical = repl.directory; } catch {}
+    let canonical;
+    try { canonical = retryTargetDirectory(card, store); } catch (e) {
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", e.message);
+      return sendJson(res, e.status || 409, { error: e.message, code: e.code, card: kept });
+    }
     let cwd;
     try { cwd = safeCwd(canonical); } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
     if (body.cwd && realpathOf(resolve(String(body.cwd))) !== realpathOf(cwd)) {

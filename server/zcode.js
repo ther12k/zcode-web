@@ -165,6 +165,18 @@ function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel,
   });
 }
 
+/** Dot round7 P2: retry target directory is FAIL-CLOSED — only the
+ *  server-resolved replacement session row counts. Missing row, lookup
+ *  error, or no directory rejects; never fall back to card.cwd. */
+export function retryTargetDirectory(card, store) {
+  const fail = () => { throw Object.assign(new Error("replacement session directory unavailable — retry not sent"), { status: 409, code: "TARGET_CONTEXT_UNAVAILABLE" }); };
+  if (!card?.replacementSessionId) fail();
+  let repl;
+  try { repl = store.get(card.replacementSessionId); } catch { fail(); }
+  if (!repl?.directory) fail();
+  return repl.directory;
+}
+
 export class JobManager {
   constructor() {
     this.jobs = new Map();
@@ -273,9 +285,23 @@ export class JobManager {
   /** Dot round6 P2: a pre-accept retry rejection (missing attachment,
    *  cwd mismatch) is recorded ON the card and broadcast — never a
    *  silent no-op; no retry job is started and the card is retained. */
+  /** Dot round7 P2: the card's active (or succeeded) retry attempt, if
+   *  any — resolved BEFORE pre-accept validation so a second viewer's
+   *  rejected request replays/preserves it instead of clearing it. */
+  activeRetryFor(jobId) {
+    const card = this.findFailedCard(jobId);
+    if (!card?.retryJobId) return null;
+    const job = this.jobs.get(card.retryJobId);
+    if (job && (!TERMINAL.has(job.status) || job.status === "succeeded")) return { job, card: { ...card } };
+    return null;
+  }
+
   noteFailedCardRejection(jobId, status, error) {
     const card = this.findFailedCard(jobId);
     if (!card) return null;
+    // Dot round7 P2: a rejection must never clear another viewer's
+    // ACTIVE retry attempt — ownership/status stay linked.
+    if (this.activeRetryFor(jobId)) return { ...card };
     card.retryJobId = null;
     card.retryStatus = status;
     card.retryError = error;

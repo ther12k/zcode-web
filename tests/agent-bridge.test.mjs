@@ -27,7 +27,7 @@ process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-b
 // the fake re-reads this file per turn, letting tests flip behavior mid-run
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
 
-const { JobManager, config } = await import("../server/zcode.js");
+const { JobManager, config, retryTargetDirectory } = await import("../server/zcode.js");
 const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError } = await import("../server/agent-host.mjs");
 const { ProtocolClient } = await import("../server/protocol-client.mjs");
 
@@ -1123,4 +1123,33 @@ test("round6: noteFailedCardRejection surfaces error, card retained, no job", as
   assert.equal(kept.retryJobId, null, "no job started pre-accept");
   assert.equal(mgr.failedForSession("sess_old_r6").length, 1, "card retained");
   assert.equal(mgr.noteFailedCardRejection("nope", "rejected", "x"), null);
+});
+
+// Dot round7 P2s: (1) retry target fail-closed — missing row / store
+// error / no directory reject, never card.cwd fallback, no job;
+// (2) second viewer's rejection preserves active retryJobId, replay
+// resolves first, exactly one dispatch.
+test("round7: retry target fail-closed + active retry preserved on rejection", async () => {
+  const card = { jobId: "job-r7", sessionId: "sess_old_r7", replacementSessionId: "sess_new_r7", text: "x", attachments: [], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 };
+  for (const store of [{ get: () => null }, { get: () => { throw new Error("db boom"); } }, { get: () => ({}) }]) {
+    assert.throws(() => retryTargetDirectory(card, store), (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409);
+  }
+  assert.throws(() => retryTargetDirectory({ ...card, replacementSessionId: null }, { get: () => ({ directory: ROOT }) }), /unavailable/);
+  assert.equal(retryTargetDirectory(card, { get: () => ({ directory: ROOT }) }), ROOT);
+
+  const mgr = newManager();
+  const activeJob = { id: "retry-active-r7", sessionId: "sess_new_r7", status: "running" };
+  mgr.jobs.set(activeJob.id, activeJob);
+  mgr.failedQueued.set("sess_old_r7", [{ ...card, retryJobId: activeJob.id, retryStatus: "running", retryAttempt: 1 }]);
+  const before = mgr.jobs.size;
+  const kept = mgr.noteFailedCardRejection("job-r7", "rejected", "attachment no longer available");
+  assert.equal(kept.retryJobId, activeJob.id, "active attempt not cleared by second viewer");
+  assert.equal(kept.retryStatus, "running", "active status preserved");
+  const replay = mgr.activeRetryFor("job-r7");
+  assert.equal(replay.job.id, activeJob.id, "replay resolves active attempt first");
+  const again = mgr.retryFailedQueued("job-r7", { cwd: ROOT });
+  assert.equal(again.job.id, activeJob.id, "valid click while running replays same job");
+  assert.equal(again.replayed, true);
+  assert.equal(mgr.jobs.size, before, "exactly one dispatch — no duplicate job");
+  assert.equal(mgr.failedForSession("sess_old_r7")[0].retryJobId, activeJob.id, "original attempt remains linked");
 });
