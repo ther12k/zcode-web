@@ -1408,3 +1408,16 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .failed-prompt-card{background:#3d2a24;border-color:#6e463c;color:#ecc9bc;max-width:100%;flex-wrap:wrap}
 .failed-queue .queued-item-save{background:#4a332b;border:1px solid #7a4a42;color:#f0d5ca;border-radius:3px;padding:1px 6px;font-size:10.5px;cursor:pointer;white-space:nowrap}
 .failed-queue .queued-item-save:hover{background:#5a3f35}
+
+/* ZWUI-106 desktop parity strip + sidebar day grouping */
+.parity-strip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 14px 0}
+.parity-chip{display:inline-flex;align-items:center;gap:5px;background:#2a2c29;border:1px solid #3f423e;border-radius:999px;padding:3px 9px;font-size:11px;color:#c9cfc6;white-space:nowrap}
+button.parity-chip:hover{border-color:#6a7367;background:#363835}
+.parity-chip.is-active{color:#cfe3bd;border-color:#55634c}
+.parity-todos{flex-basis:100%;list-style:none;margin:2px 0 4px;padding:6px 10px;background:#252724;border:1px solid #3c3f3b;border-radius:8px;max-height:180px;overflow-y:auto}
+.parity-todo{display:flex;align-items:flex-start;gap:8px;font-size:11.5px;color:#aeb6ab;line-height:1.55;padding:3px 0}
+.parity-todo.is-completed{color:#7d8679;text-decoration:line-through}
+.parity-todo.is-in_progress{color:#d6e2c9}
+.session-day-heading{padding:10px 10px 4px;font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#7d8679}
+.nav-button.is-unavailable{opacity:.55;cursor:not-allowed}
+@media (max-width:640px){.parity-strip{padding:6px 10px 0}.parity-chip{font-size:10.5px;padding:3px 7px}}

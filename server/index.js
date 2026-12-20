@@ -1677,13 +1677,33 @@ async function handleApi(req, res, url) {
         status: line.slice(0, 2),
         path: line.slice(3),
       }));
-      execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd }, (e2, branch) => {
-        // the origin remote binds bare #N references to a repository
-        // (issue resolution rule: never guess a repo for a bare number)
-        execFile("git", ["remote", "get-url", "origin"], { cwd }, (e3, rurl) => {
-          return sendJson(res, 200, {
-            cwd, entries, branch: e2 ? null : String(branch).trim(),
-            remote: e3 ? null : parseGitRemote(String(rurl).trim()),
+      // ZWUI-106: tracked +/- totals for the desktop's changed-files chip
+      // (staged + unstaged numstat; untracked files have no numstat and are
+      // counted in entries only — the chip labels this honestly)
+      const numstat = (args) => new Promise((resolveStats) => {
+        execFile("git", args, { cwd, maxBuffer: 1024 * 1024 }, (e, out) => {
+          if (e) return resolveStats(null);
+          let insertions = 0, deletions = 0;
+          for (const line of String(out).split("\n").filter(Boolean)) {
+            const [add, del] = line.split("\t");
+            insertions += Number(add) || 0;
+            deletions += Number(del) || 0;
+          }
+          resolveStats({ insertions, deletions });
+        });
+      });
+      Promise.all([numstat(["diff", "--numstat"]), numstat(["diff", "--cached", "--numstat"])]).then(([unstaged, staged]) => {
+        const stats = unstaged && staged
+          ? { insertions: unstaged.insertions + staged.insertions, deletions: unstaged.deletions + staged.deletions }
+          : null;
+        execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd }, (e2, branch) => {
+          // the origin remote binds bare #N references to a repository
+          // (issue resolution rule: never guess a repo for a bare number)
+          execFile("git", ["remote", "get-url", "origin"], { cwd }, (e3, rurl) => {
+            return sendJson(res, 200, {
+              cwd, entries, stats, branch: e2 ? null : String(branch).trim(),
+              remote: e3 ? null : parseGitRemote(String(rurl).trim()),
+            });
           });
         });
       });

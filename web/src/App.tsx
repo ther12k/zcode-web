@@ -27,6 +27,7 @@ const ToolsDialog = lazy(() => import("./components/InfoDialogs").then((m) => ({
 const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((m) => ({ default: m.AnalyticsDialog })));
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
+import { groupByDay } from "./lib/parity";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
 import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
@@ -786,21 +787,31 @@ export function App() {
                   })}
                 </div>
               )}
-              {[...recent]
-                .filter((s) => !prefs.pinnedSessions.includes(s.id) && !prefs.hiddenSessions.includes(s.id))
-                .sort((a, b) => (sidebarSort === "name" ? (a.title || "").localeCompare(b.title || "") : 0))
-                .map((s) => (
-                  <SessionRow
-                    key={s.id}
-                    row={s}
-                    active={s.id === activeSessionId}
-                    working={workingSessionIds.has(s.id) || s.active}
-                    prefs={prefs}
-                    onSelect={() => selectSession(s.id, s.directory)}
-                    onPin={(pin) => updatePrefs({ pinnedSessions: pin ? [...prefs.pinnedSessions, s.id] : prefs.pinnedSessions.filter((x) => x !== s.id) })}
-                    onHide={() => setPendingArchive({ id: s.id, label: prefs.displayAliases[s.id] || s.title || s.id })}
-                  />
-                ))}
+              {/* ZWUI-106: desktop Today/Yesterday grouping (recent sort);
+                  name sort stays a flat alphabetical list */}
+              {(sidebarSort === "name"
+                ? [{ bucket: null as string | null, rows: [...recent]
+                    .filter((s) => !prefs.pinnedSessions.includes(s.id) && !prefs.hiddenSessions.includes(s.id))
+                    .sort((a, b) => (a.title || "").localeCompare(b.title || "")) }]
+                : groupByDay([...recent].filter((s) => !prefs.pinnedSessions.includes(s.id) && !prefs.hiddenSessions.includes(s.id)), Date.now())
+                    .map((g) => ({ bucket: g.bucket as string | null, rows: g.rows }))
+              ).map((group) => (
+                <div key={group.bucket ?? "all"} className="session-day-group">
+                  {group.bucket && <div className="session-day-heading">{group.bucket}</div>}
+                  {group.rows.map((s) => (
+                    <SessionRow
+                      key={s.id}
+                      row={s}
+                      active={s.id === activeSessionId}
+                      working={workingSessionIds.has(s.id) || s.active}
+                      prefs={prefs}
+                      onSelect={() => selectSession(s.id, s.directory)}
+                      onPin={(pin) => updatePrefs({ pinnedSessions: pin ? [...prefs.pinnedSessions, s.id] : prefs.pinnedSessions.filter((x) => x !== s.id) })}
+                      onHide={() => setPendingArchive({ id: s.id, label: prefs.displayAliases[s.id] || s.title || s.id })}
+                    />
+                  ))}
+                </div>
+              ))}
               {!recent.length && <p className="no-tasks">No sessions yet.</p>}
             </div>
           ) : (
@@ -860,6 +871,14 @@ export function App() {
               {!roots.length && <p className="no-tasks">No workspaces.</p>}
             </div>
           )}
+          {/* ZWUI-106: desktop entries with no web data source yet — shown
+              for parity, labelled unavailable honestly (no fake surface) */}
+          <button className="nav-button is-unavailable" title="Automations are not available in the web UI yet" disabled aria-disabled="true">
+            <Clock3 size={15} /><span className="nav-label">Automations</span><span className="nav-count">unavailable</span>
+          </button>
+          <button className="nav-button is-unavailable" title="Plugin Marketplace is not available in the web UI yet" disabled aria-disabled="true">
+            <WandSparkles size={15} /><span className="nav-label">Plugin Marketplace</span><span className="nav-count">unavailable</span>
+          </button>
           <button className="nav-button" title="Help and shortcuts" onClick={() => setModal("shortcuts")}><CircleHelp size={15} /><span className="nav-label">Help & shortcuts</span><CircleHelp size={12} className="nav-end" /></button>
         </div>
         <div className="profile-section">
