@@ -18,6 +18,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
+import { activeAgentsSummary, changedSummary, todoSummary } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
@@ -178,6 +179,26 @@ export function ChatPanel({
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
   // right rail) — running vs finished chips, polled while visible
   const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
+  // ZWUI-106 desktop parity strip data — session-store todos + git status
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [todosOpen, setTodosOpen] = useState(false);
+  const [changed, setChanged] = useState<{ entries: { status: string; path: string }[]; stats: { insertions: number; deletions: number } | null } | null>(null);
+  // ZWUI-106: changed-files chip data (read-only git status; hidden when
+  // the git API is disabled or the tree is clean — never fabricated)
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      if (document.visibilityState !== "visible") return;
+      const token = localStorage.getItem("zcode-web-token") || "";
+      void fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
+        .then(async (r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+        .then((j) => { if (alive) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
+        .catch(() => { if (alive) setChanged(null); });
+    };
+    load();
+    const timer = setInterval(load, 15000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [cwd, sessionId]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -252,7 +273,7 @@ export function ChatPanel({
     setContextTokens(d.contextTokens ?? null);
     setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
-    setWorkedMs(d.workedMs ?? 0);
+    setWorkedMs(d.workedMs ?? 0); setTodos(d.todos ?? []);
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
@@ -278,7 +299,7 @@ export function ChatPanel({
     });
     setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
-    if (d.workedMs != null) setWorkedMs(d.workedMs);
+    if (d.workedMs != null) setWorkedMs(d.workedMs); if (d.todos) setTodos(d.todos);
     if (d.tokensTotal != null) setSessionTokensTotal(d.tokensTotal);
     if (d.contextTokens != null) setContextTokens(d.contextTokens);
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
@@ -1920,6 +1941,45 @@ export function ChatPanel({
         />
       </Suspense>
 
+      {(() => {
+        const todo = todoSummary(todos);
+        const files = changedSummary(changed?.entries, changed?.stats);
+        const agents = activeAgentsSummary(subagents);
+        if (!todo && !files && !agents) return null;
+        return (
+          <div className="parity-strip" aria-label="Session progress" aria-live="polite">
+            {todo && (
+              <button type="button" className="parity-chip" aria-expanded={todosOpen}
+                title="Todo progress from the session store — click for the list"
+                onClick={() => setTodosOpen((v) => !v)}>
+                <CheckCheck size={12} /><span>{todo.label}</span><ChevronDown size={11} />
+              </button>
+            )}
+            {files && (
+              <span className="parity-chip" title="Working-tree changes (tracked +/- from git numstat; untracked counted as files only)">
+                <FileText size={12} /><span>{files.label}</span>
+              </span>
+            )}
+            {agents && (
+              <span className="parity-chip is-active" title="Sub-agents currently running in this session">
+                <Bot size={12} /><span>{agents.label}</span>
+              </span>
+            )}
+            {todo && todosOpen && (
+              <ul className="parity-todos">
+                {todos.map((t, i) => (
+                  <li key={i} className={`parity-todo is-${t.status}`}>
+                    {t.status === "completed" ? <Check size={12} className="success-text" />
+                      : t.status === "in_progress" ? <LoaderCircle size={12} className="spin" />
+                      : <span className="unchecked-step" />}
+                    <span>{t.content}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        );
+      })()}
       {subagents.length > 0 && (
         <div className="subagent-strip" aria-label="Sub agents" aria-live="polite">
           <span className="subagent-strip-label"><Bot size={12} />Agents</span>
@@ -2165,7 +2225,7 @@ export function ChatPanel({
             }}
             placeholder={!providerLive
               ? "No model provider configured on this host — set one up before sending"
-              : sessionId ? "Ask for follow-up changes…" : "What would you like to build?"}
+              : busy ? "Keep typing to queue follow-up changes…" : sessionId ? "Ask for follow-up changes…" : "What would you like to build?"}
             aria-label="Message Zcode"
             role="combobox"
             aria-expanded={cmdQuery != null && cmdMatches.length > 0}
@@ -2444,7 +2504,7 @@ function ToolActivity({ name, status, detail, live = false, createdAt }: { name:
   // shorten to their server.tool form (mcp__node_repl__js → node_repl.js).
   const label = name.startsWith("mcp__") ? name.split("__").slice(1).join(".") : name;
   // Codex/Claude-Code-style row: icon + past-tense verb + target preview
-  const verb = ({ Read: "Read", View: "Read", Edit: "Edited", Write: "Wrote", Bash: "Ran", Grep: "Searched", Search: "Searched", Glob: "Found files", WebFetch: "Fetched", WebSearch: "Searched web", Task: "Agent", Agent: "Agent", TodoWrite: "Updated plan", NotebookEdit: "Edited notebook" } as Record<string, string>)[label] || label;
+  const verb = ({ Read: "Read", View: "Read", Edit: "Edited", Write: "Wrote", Bash: "Ran", Grep: "Searched", Search: "Searched", Glob: "Found files", WebFetch: "Fetched", WebSearch: "Searched web", Task: "Agent", Agent: "Agent", Skill: "Skill", SendMessage: "Message", Message: "Message", Explore: "Explored", TodoWrite: "Updated plan", NotebookEdit: "Edited notebook" } as Record<string, string>)[label] || label;
   const ToolIcon = label === "Bash" ? Terminal : label === "Read" || label === "View" ? Eye : label === "Edit" || label === "Write" || label === "NotebookEdit" ? SquarePen : label === "Grep" || label === "Search" ? Search : label === "Glob" ? FolderClosed : label === "WebFetch" || label === "WebSearch" ? Globe : label === "Task" || label === "Agent" || label === "Skill" ? Sparkles : Wrench;
   const summary = toolDetailSummary(detail);
   const parsedDetail = parseToolDetail(detail);
