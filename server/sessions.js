@@ -19,17 +19,54 @@ const ANALYTICS_TTL_MS = 10 * 60_000;
 // after a FAILED build, wait this long before letting a request trigger
 // another one (a missing/broken DB would otherwise be re-scanned per request)
 const ANALYTICS_ERROR_RETRY_MS = 30_000;
+// Dot round9: every main-thread SQLite open gets a TIGHT busy bound —
+// node:sqlite is synchronous, so a 5s lock-wait froze the whole event
+// loop (health/cancel/realtime all stalled behind a held CLI write lock).
+// 50ms absorbs ordinary writer bursts; a real held lock fails fast as
+// DB_BUSY and callers retry asynchronously (watcher) or answer 503 and
+// let the client's poll retry. The analytics WORKER keeps 5s — it runs
+// off the main thread, where waiting is free.
+export const DB_BUSY_TIMEOUT_MS = 50;
+const isBusy = (e) => /locked|busy/i.test(String(e?.message || e));
 
 // Compact artifact summary for a tool part (shape: CLI 0.16.5
 // {type:"tool", tool, callID, state:{status, input, output…}}).
-function toolSummary(part) {
+function toolSummary(part, interactionIds = new Map()) {
   const input = part.state?.input || {};
   const primary = input.command || input.filePath || input.path || input.query || input.pattern || input.url;
-  return {
+  const summary = {
     name: part.tool || "tool",
     status: part.state?.status || "unknown",
-    detail: String(primary || JSON.stringify(input)).slice(0, 160),
+    createdAt: Number(part.state?.time?.start) || null,
+    detail: String(primary || JSON.stringify(input)).slice(0, 8000),
   };
+  // AskUserQuestion is persisted as a tool part BEFORE the user answers,
+  // including when the turn runs in the desktop app. Carry the full
+  // structured questions (not the 160-char detail) so the web UI can show
+  // the same waiting card the desktop shows.
+  if (part.tool === "AskUserQuestion" && Array.isArray(input.questions)) {
+    summary.callId = String(part.callID || "");
+    summary.interactionId = interactionIds.get(summary.callId) || "";
+    summary.questions = input.questions
+      .filter((q) => q && typeof q === "object" && q.question && Array.isArray(q.options))
+      .slice(0, 4)
+      .map((q) => ({
+        question: String(q.question).slice(0, 2000),
+        header: String(q.header || "Question").slice(0, 80),
+        multiSelect: Boolean(q.multiSelect),
+        options: q.options
+          .filter((o) => o && typeof o === "object" && (o.label || o.value))
+          .slice(0, 8)
+          .map((o) => ({
+            label: String(o.label ?? o.value).slice(0, 300),
+            ...(o.description ? { description: String(o.description).slice(0, 500) } : {}),
+          })),
+      }));
+    if (summary.questions.length) {
+      summary.detail = `${summary.questions[0].header}: ${summary.questions[0].question}`.slice(0, 160);
+    }
+  }
+  return summary;
 }
 
 // Desktop artifacts are stored as file parts. Some resolve through the
@@ -107,15 +144,15 @@ export class SessionStore {
     }
     let db;
     try {
-      db = new DatabaseSync(this.dbPath, { readOnly: true });
+      db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: DB_BUSY_TIMEOUT_MS });
     } catch (openErr) {
       // readonly open can fail while the CLI holds a write lock in WAL edge
       // cases — retry through a normal connection before giving up
       try {
-        db = new DatabaseSync(this.dbPath);
-      } catch {
+        db = new DatabaseSync(this.dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
+      } catch (retryErr) {
         const e = new Error("session database could not be opened: " + openErr.message);
-        e.code = "DB_OPEN_FAILED";
+        e.code = isBusy(retryErr) || isBusy(openErr) ? "DB_BUSY" : "DB_OPEN_FAILED";
         throw e;
       }
     }
@@ -123,7 +160,7 @@ export class SessionStore {
       return db.prepare(sql).all(...params);
     } catch (sqlErr) {
       const e = new Error("session database query failed: " + sqlErr.message);
-      e.code = "DB_QUERY_FAILED";
+      e.code = isBusy(sqlErr) ? "DB_BUSY" : "DB_QUERY_FAILED";
       throw e;
     } finally {
       db.close();
@@ -188,6 +225,24 @@ export class SessionStore {
         ORDER BY time_updated DESC LIMIT ?`,
       [...scope.params, limit]
     ).map((r) => ({ id: r.id, title: r.title, directory: r.directory, updatedAt: Number(r.time_updated) }));
+  }
+
+  lastModel(sessionId) {
+    try {
+      const r = this.query(
+        `SELECT provider_id, model_id, variant, mode FROM model_usage
+          WHERE session_id = ? ORDER BY started_at DESC LIMIT 1`, [sessionId])[0];
+      return r ? { providerId: r.provider_id, modelId: r.model_id, variant: r.variant, mode: r.mode } : null;
+    } catch { return null; }
+  }
+
+  subagents(sessionId) {
+    try {
+      return this.query(
+        `SELECT l.child_session_id AS id, l.label, l.agent_type AS agentType, l.model, l.status, l.phase, s.title, l.time_updated AS updatedAt
+           FROM session_task_link l LEFT JOIN session s ON s.id = l.child_session_id
+          WHERE l.parent_session_id = ? ORDER BY l.time_updated DESC LIMIT 50`, [sessionId]);
+    } catch { return []; }
   }
 
   // Goal/target for a session (real CLI data from session_target).
@@ -350,6 +405,21 @@ export class SessionStore {
       );
     } catch { /* table missing */ }
 
+    // toolCallId -> interactionId for AskUserQuestion, from the runtime
+    // auto-resolution entries the CLI persists when a question is asked.
+    const interactionIds = new Map();
+    try {
+      for (const e of this.query(
+        `SELECT data FROM session_entry WHERE session_id = ? AND type = 'runtime/user_input_auto_resolution'`,
+        [sessionId]
+      )) {
+        try {
+          const d = JSON.parse(e.data);
+          if (d.toolCallId && d.interactionId) interactionIds.set(String(d.toolCallId), String(d.interactionId));
+        } catch { /* malformed entry */ }
+      }
+    } catch { /* older store without session_entry */ }
+
     const turns = [];
     for (const r of pageAsc) {
       let msg = {};
@@ -384,7 +454,7 @@ export class SessionStore {
         // a compaction is stored twice (timeline part + compaction part);
         // one row per operationId
         if (timelineEntry && !turn.timeline.some((e) => e.op === part.operationId)) turn.timeline.push(timelineEntry);
-        if (part.type === "tool") turn.tools.push(toolSummary(part));
+        if (part.type === "tool") turn.tools.push(toolSummary(part, interactionIds));
         else if (part.type === "file") turn.files.push(fileSummary(part));
         if (timelineEntry) timelineEntry.op = part.operationId || undefined;
       }
@@ -592,7 +662,7 @@ export class ContentSearchIndex {
     if (!existsSync(this.sourceDbPath)) return null;
     if (!this.ready) {
       mkdirSync(dirname(this.dbPath), { recursive: true });
-      const db = new DatabaseSync(this.dbPath);
+      const db = new DatabaseSync(this.dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
       db.exec(`
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(text, session_id UNINDEXED, message_id UNINDEXED);
@@ -623,7 +693,7 @@ export class ContentSearchIndex {
     // ZWUI-059: a missing source DB is a normal condition (fresh install),
     // not a crash — report an empty index instead of throwing ENOENT.
     if (!existsSync(this.sourceDbPath)) return { indexedThrough: 0, total: 0 };
-    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true });
+    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true, timeout: DB_BUSY_TIMEOUT_MS });
     try {
       if (!this.#open()) return { indexedThrough: 0, total: 0 };
       const total = this.#maxSourceRowid(source);
@@ -685,7 +755,7 @@ export class ContentSearchIndex {
 // marks user-set titles with title_source='custom' (the schema's CHECK
 // allows default/first_input/generated/custom — 'user' violates it).
 export function renameSession(dbPath, sessionId, title) {
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
   try {
     const info = db
       .prepare("UPDATE session SET title = ?, title_source = 'custom', time_title_updated = ? WHERE id = ? AND id NOT LIKE 'sess_subagent_%'")

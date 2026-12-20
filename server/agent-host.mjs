@@ -106,6 +106,44 @@ export function resolveBuiltinProviderPath(cliEntry) {
   return null;
 }
 
+/** Structured session-not-found verdict ONLY (Dot round1 P2): the protocol
+ *  error frame carries {code, message, data} — message text is never a
+ *  classifier, so an unrelated failure mentioning "not found"/"expired"
+ *  (a missing file, an expired token) cannot masquerade as a missing
+ *  session and silently reroute the message into a fresh chat. */
+const SESSION_NOT_FOUND_CODES = new Set([
+  "session_not_found", "session-not-found", "sessionnotfound",
+  "session_unknown", "session-unknown", "unknown_session", "unknown-session",
+]);
+export function isSessionNotFoundError(e) {
+  const codes = [e?.code, e?.data?.code, e?.data?.kind, e?.data?.reason];
+  // -32001 is the agent-server's structured unknown-session code on the
+  // wire (see tests/fixtures/fake-agent-server.mjs); it is a code verdict,
+  // not message matching — a generic error merely MENTIONING an absent
+  // dependency/session in its message never qualifies.
+  return codes.some((c) =>
+    c === -32001 ||
+    (typeof c === "string" && SESSION_NOT_FOUND_CODES.has(c.trim().toLowerCase())));
+}
+
+// Dot round4 P2: the ACTUAL runtime mode of a resumed session, as reported
+// by the CLI itself (resume/read result), never the mode the caller merely
+// requested. Returns null when the wire does not say — unknown must force
+// an explicit setMode before send, not a silent assumption.
+const KNOWN_MODES = new Set(["plan", "build", "edit", "yolo"]);
+export function actualModeFrom(result) {
+  const candidates = [
+    result?.projection?.mode,
+    result?.projection?.session?.mode,
+    result?.session?.mode,
+    result?.mode,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && KNOWN_MODES.has(c)) return c;
+  }
+  return null;
+}
+
 export class AgentHost {
   constructor({ cwd, cliNode, cliEntry, zcodeHome, stderrSink, log }) {
     this.cwd = cwd;
@@ -146,10 +184,20 @@ export class AgentHost {
         { status: 503 },
       );
     }
-    const webDir = join(this.zcodeHome, "web");
-    mkdirSync(webDir, { recursive: true });
-    const personalPath = join(webDir, "provider_config.json");
-    this.refreshPersonalConfig(personalPath);
+    // Desktop parity (ZWUI-097): when the desktop app's own
+    // v2/provider_config.json exists it is the source of truth — use it
+    // directly so web and desktop share providers/models/keys exactly.
+    // The legacy cli/config.json translation is only a fallback for
+    // installs without a desktop config (it had drifted: different CCS
+    // endpoint/kind and missing models).
+    const desktopPath = join(this.zcodeHome, "v2", "provider_config.json");
+    let personalPath = desktopPath;
+    if (!existsSync(desktopPath)) {
+      const webDir = join(this.zcodeHome, "web");
+      mkdirSync(webDir, { recursive: true });
+      personalPath = join(webDir, "provider_config.json");
+      this.refreshPersonalConfig(personalPath);
+    }
     return {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
@@ -335,9 +383,12 @@ export class AgentHost {
   }
 
   /** User's pick from the web UI: echo the chosen option's response payload. */
-  resolvePermission(requestId, optionId) {
+  resolvePermission(requestId, optionId, sessionId) {
     const record = this.pendingPermissions.get(String(requestId));
     if (!record) return null;
+    // bound to the exact session that raised it: a mismatched answer must
+    // settle NOTHING (Dot round1 P2, same class as user-input below)
+    if (sessionId !== undefined && record.sessionId !== String(sessionId || "")) return "mismatch";
     const original = (Array.isArray(record.params?.options) ? record.params.options : [])
       .find((o) => o && String(o.optionId) === String(optionId));
     if (!original) return false;
@@ -459,9 +510,12 @@ export class AgentHost {
 
   /** The web UI's answer: accept carries answers keyed by question text
    *  (multi-select joins labels with ", " — free-form "Other" text wins). */
-  resolveUserInput(requestId, action, answers) {
+  resolveUserInput(requestId, action, answers, sessionId) {
     const record = this.pendingUserInputs.get(String(requestId));
     if (!record) return null;
+    // bound to the exact sessionId+requestId pair that raised it: an answer
+    // addressed to another session settles NOTHING (Dot round1 P2)
+    if (sessionId !== undefined && record.sessionId !== String(sessionId || "")) return "mismatch";
     const normalized = String(action || "");
     if (normalized === "accept") {
       const clean = {};
@@ -531,7 +585,7 @@ export class AgentHost {
 
   /** Wait for storage/registry startup, then create-or-resume a session.
    *  strict: a failed resume throws instead of creating a fresh session. */
-  async ensureSession({ resumeId, mode, strict = false }) {
+  async ensureSession({ resumeId, mode, strict = false, confirmNewSession = false }) {
     // storage migration can take a moment on first boot of a new CLI version
     await this.client.request("runtime/capabilities", {}, 30_000).catch(() => null);
     const captureLevels = (result, sessionId) => {
@@ -545,15 +599,48 @@ export class AgentHost {
     const dwf = process.env.ZCODE_AGENT_DWF === "0" ? {} : { dynamicWorkflowEnabled: true };
     let sessionId;
     if (resumeId) {
-      try {
-        const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf });
-        this.sessions.set(resumeId, { mode });
-        captureLevels(r, resumeId);
-        sessionId = resumeId;
-      } catch (e) {
-        if (strict) throw e;
-        // unknown/expired session id → fall through to a fresh create
-        this.log(`agent-host: resume ${resumeId} failed (${e.message}); creating fresh session`);
+      // A follow-up must NEVER silently land in a fresh session: resume
+      // timeouts (observed live 2026-12-19, sess_07b536c7) used to fall
+      // through to session/create, so the message appeared lost / in a new
+      // chat. Retry once with a long timeout; only an explicit
+      // unknown/not-found verdict may fall through to a fresh create.
+      let lastErr = null;
+      for (const timeoutMs of [30_000, 90_000]) {
+        try {
+          const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf }, timeoutMs);
+          // Dot round4/5 P2: resume keeps the session's PRIOR runtime
+          // mode, which may have changed outside this host (desktop/CLI)
+          // since we last confirmed one. Cache ONLY what the CLI reports
+          // on THIS resume; a stale cached mode must never satisfy the
+          // caller's reconcile. Unknown stays null → setMode pre-send.
+          this.sessions.set(resumeId, { mode: actualModeFrom(r) });
+          captureLevels(r, resumeId);
+          sessionId = resumeId;
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          this.log(`agent-host: resume ${resumeId} attempt failed (${e.message})`);
+        }
+      }
+      if (!sessionId) {
+        // structured verdict only — never message-text matching (Dot P2)
+        const missing = isSessionNotFoundError(lastErr);
+        if (strict || !missing) {
+          throw Object.assign(
+            new Error(`Could not resume session ${resumeId}: ${lastErr?.message || "unknown error"}. Your message was NOT sent to a new session — retry sending.`),
+            { code: "RESUME_FAILED" },
+          );
+        }
+        if (!confirmNewSession) {
+          // a genuinely missing session still needs the user's explicit
+          // confirmation before the message lands in a brand-new chat
+          throw Object.assign(
+            new Error(`Session ${resumeId} no longer exists. Your message was NOT sent — confirm to start a new session and resend.`),
+            { code: "SESSION_NOT_FOUND_CONFIRM_REQUIRED", status: 409 },
+          );
+        }
+        this.log(`agent-host: resume ${resumeId} structured session-not-found + explicit confirm; creating fresh session`);
       }
     }
     if (!sessionId) {
@@ -564,7 +651,8 @@ export class AgentHost {
       });
       sessionId = r?.sessionId ?? r?.session?.sessionId;
       if (!sessionId) throw new Error("agent-server did not return a sessionId");
-      this.sessions.set(sessionId, { mode });
+      // create applies the requested mode itself; a reported actual wins
+      this.sessions.set(sessionId, { mode: actualModeFrom(r) ?? mode ?? null });
       captureLevels(r, sessionId);
     }
     // session/event delivery is OPT-IN: without a subscription the terminal
@@ -575,11 +663,30 @@ export class AgentHost {
     // deterministic model metadata (reasoning levels) before the first send
     const read = await this.client.request("session/read", { sessionId }).catch(() => null);
     captureLevels(read, sessionId);
+    // freshest runtime truth we have: if the read reports a mode (e.g. the
+    // desktop changed it between turns), it overrides our cached value so
+    // the caller's pre-send reconcile compares against reality
+    const reported = actualModeFrom(read);
+    if (reported) this.sessions.set(sessionId, { mode: reported });
+    else if (resumeId && sessionId === resumeId) {
+      // Dot round5 P2: neither resume nor read reported a mode — the
+      // actual mode is UNKNOWN, so any cached value is dropped and the
+      // caller must confirm via setMode before sending.
+      this.sessions.set(sessionId, { mode: null });
+    }
     return { sessionId, resumed: Boolean(resumeId && sessionId === resumeId) };
   }
 
   async setMode(sessionId, mode) {
-    await this.client.request("session/setMode", { sessionId, mode });
+    try {
+      await this.client.request("session/setMode", { sessionId, mode });
+    } catch (e) {
+      // transition unconfirmed: forget the cached mode so a retry must
+      // re-apply instead of trusting a stale value
+      if (this.sessions.has(sessionId)) this.sessions.set(sessionId, { mode: null });
+      throw e;
+    }
+    this.sessions.set(sessionId, { mode });
   }
 
   async send(sessionId, content, modelSelection) {

@@ -17,8 +17,9 @@ RUN npm run build
 
 FROM node:24-slim
 
+# python3: ZWUI-105 project-shell PTY helper (stdlib pty, no native deps)
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ripgrep ca-certificates procps \
+ && apt-get install -y --no-install-recommends git ripgrep ca-certificates procps python3 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

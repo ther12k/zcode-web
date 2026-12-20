@@ -137,7 +137,8 @@ test("Ctrl+K opens the search dialog and Escape closes it", async ({ page }) => 
 });
 
 test("skills launcher lists real skills and drafts the composer", async ({ page }) => {
-  await page.locator(".secondary-nav .nav-button", { hasText: "Skills" }).click();
+  // the Skills row expands inline; the eye opens the full dialog
+  await page.getByLabel("Expand skills").click();
   const dialog = page.getByRole("dialog", { name: /expertise, on demand/ });
   await expect(dialog).toBeVisible();
   // two-column skill cards need the wide dialog, not the 512px default
@@ -152,26 +153,47 @@ test("skills launcher lists real skills and drafts the composer", async ({ page 
   await expect(dialog).toBeHidden();
   await expect(page.getByLabel("Message Zcode")).toHaveValue("Use the fake-deploy skill: ");
   // re-selecting the same skill must not duplicate the injected text
-  await page.locator(".secondary-nav .nav-button", { hasText: "Skills" }).click();
+  await page.getByLabel("Expand skills").click();
   await expect(dialog).toBeVisible();
   await dialog.getByLabel("Search skills").fill("deploy");
   await dialog.locator(".skill-card").click();
   await expect(page.getByLabel("Message Zcode")).toHaveValue("Use the fake-deploy skill: ");
 });
 
-test("sidebar Projects view lists roots and expands to sessions", async ({ page }) => {
-  // Sessions is the default active view — switch to Projects explicitly
+test("sidebar Projects view groups sessions by project directory", async ({ page }) => {
+  // projects are the directories sessions belong to, not workspace roots
+  await page.route(/\/api\/sessions\/recent\?.*/, async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ sessions: [
+        { id: "sess_proj1", title: "project probe", directory: "/home/ther12k/Workspace/demo-project", updatedAt: Date.now(), createdAt: Date.now() },
+      ] }),
+    })
+  );
+  // expanding fetches the exact per-directory list — serve the same row
+  await page.route(/\/api\/sessions\?cwd=/, async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ sessions: [
+        { id: "sess_proj1", title: "project probe", directory: "/home/ther12k/Workspace/demo-project", updatedAt: Date.now(), createdAt: Date.now() },
+      ] }),
+    })
+  );
+  await page.reload();
+  await page.waitForLoadState("domcontentloaded");
   await page.getByRole("tab", { name: "Projects" }).click();
-  // fresh CI workspaces are empty — create a project like a user would
-  await page.request.post("/api/projects", {
-    headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
-    data: { name: "demo-project" },
-  });
-  await expect(page.locator(".sidebar-group").first()).toBeVisible();
-  const toggle = page.locator(".group-toggle").first();
-  await toggle.click();
-  // project headings (dirs) appear inside the expanded group
-  await expect(page.locator(".project-heading").first()).toBeVisible({ timeout: 5000 });
+  const group = page.locator(".project-group").first();
+  await expect(group).toBeVisible();
+  await expect(group.locator(".project-heading")).toContainText("demo-project");
+  // first project auto-expands; its sessions list inside
+  await expect(group.locator(".project-tasks .task-row", { hasText: "project probe" })).toBeVisible({ timeout: 5000 });
+  // collapse and re-expand via the heading toggle
+  await group.locator(".project-toggle").click();
+  await expect(group.locator(".project-tasks")).toHaveCount(0);
+  await group.locator(".project-toggle").click();
+  await expect(group.locator(".project-tasks .task-row", { hasText: "project probe" })).toBeVisible({ timeout: 5000 });
 });
 
 test("search dialog opens on the latest sessions list", async ({ page }) => {
@@ -654,10 +676,12 @@ test.describe("telemetry surfaces", () => {
     // tool rows live inside the turn's "Steps" fold — open it first
     const fold = page.locator("details.history-thinking > summary").first();
     await fold.click();
-    const trigger = page.locator(".activity-trigger", { hasText: "Bash" }).first();
+    // friendly rows lead with the verb ("Ran"), not the raw tool name
+    const trigger = page.locator(".activity-trigger", { hasText: "Ran" }).first();
     await expect(trigger).toBeVisible();
     await expect(trigger.locator(".activity-summary")).toHaveText("npm test");
-    await expect(trigger).toContainText("completed");
+    // completed shows the success check, not a "completed" label
+    await expect(trigger.locator(".success-text")).toHaveCount(1);
   });
 
   test("agent terminal drawer lists bash evidence and is read-only", async ({ page }) => {    await page.locator(".chat-context .context-menu-wrap button").click();
@@ -835,7 +859,7 @@ test("cancelled resumed session settles idle and survives reload", async ({ page
   const { fileURLToPath } = await import("node:url");
   const dbDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   for (const col of ["title_source", "time_title_updated"]) {
     try { db.exec(`ALTER TABLE session ADD COLUMN ${col} ${col === "title_source" ? "TEXT NOT NULL DEFAULT 'first_input'" : "INTEGER"}`); } catch { /* already present */ }
   }
@@ -868,7 +892,7 @@ test("cancelled resumed session settles idle and survives reload", async ({ page
   await expect(page.locator(".composer-hint")).not.toContainText("streaming in the Zcode app");
   // NOW poison the store the way a cancelled mid-stream turn looks, and
   // reload: the registry's terminal verdict must keep the session idle
-  const db2 = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db2 = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db2.prepare("UPDATE message SET data = ? WHERE id = 'msg_ri'")
     .run(JSON.stringify({ role: "assistant", time: { created: Date.now() - 60_000 } }));
   db2.close();
@@ -1355,7 +1379,7 @@ test.describe("ZWUI-058: clipboard copy", () => {
   });
 });
 
-test("ZWUI-056: session rows render the desktop's single-line shape (title + right-aligned project/time)", async ({ page }) => {
+test("ZWUI-056: session rows render two lines (title, then project + time)", async ({ page }) => {
   await page.route(/\/api\/sessions\/recent\?.*/, async (route) =>
     route.fulfill({
       status: 200,
@@ -1370,19 +1394,18 @@ test("ZWUI-056: session rows render the desktop's single-line shape (title + rig
   await page.getByRole("tab", { name: /Sessions/ }).click();
   const row = page.locator(".task-row", { hasText: "row shape probe" });
   await expect(row.locator(".task-title")).toHaveText("row shape probe");
-  await expect(row.locator(".task-meta .task-project")).toHaveText("proj");
+  await expect(row.locator(".task-project")).toHaveText("proj");
   await expect(row.locator(".task-meta time")).toHaveCount(1);
-  // one line like the desktop: the row stays ~30px tall even when active —
-  // the title ellipsizes instead of wrapping to a second line
+  // two lines: title on line 1, project + time on line 2 below it
   const box = (await row.locator(".task-link").boundingBox())!;
-  expect(box.height).toBeLessThan(40);
+  expect(box.height).toBeGreaterThan(36);
   const title = (await row.locator(".task-title").boundingBox())!;
+  const project = (await row.locator(".task-project").boundingBox())!;
   const time = (await row.locator(".task-meta time").boundingBox())!;
-  // same line: vertical centers align, and time sits right of the title block
-  const titleCenter = title.y + title.height / 2;
-  const timeCenter = time.y + time.height / 2;
-  expect(Math.abs(titleCenter - timeCenter)).toBeLessThan(2);
-  expect(time.x).toBeGreaterThan(title.x + (title.width ?? 0) / 2);
+  expect(project.y).toBeGreaterThan(title.y + title.height - 2);
+  // project and time share line 2, time right-aligned
+  expect(Math.abs(project.y - time.y)).toBeLessThan(3);
+  expect(time.x).toBeGreaterThan(project.x);
 });
 
 // Session options menu: rename writes through to the store (title updates in
@@ -1396,7 +1419,7 @@ test("session options menu renames and pins the open session", async ({ page }) 
   const { fileURLToPath } = await import("node:url");
   const dbDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   for (const col of ["title_source", "time_title_updated"]) {
     try { db.exec(`ALTER TABLE session ADD COLUMN ${col} ${col === "title_source" ? "TEXT NOT NULL DEFAULT 'first_input'" : "INTEGER"}`); } catch { /* already present */ }
   }
@@ -1506,7 +1529,7 @@ test("model picker groups providers, searches flexibly, and refreshes live confi
 
 test("ZWUI-080: composer and shell menus expose menu semantics", async ({ page }) => {
   // role+name, not .mode-picker: the reasoning picker shares that class
-  const modeButton = page.getByRole("button", { name: "plan", exact: true });
+  const modeButton = page.getByRole("button", { name: "build", exact: true });
   await expect(modeButton).toHaveAttribute("aria-haspopup", "menu");
   await expect(modeButton).toHaveAttribute("aria-expanded", "false");
   await modeButton.click();
@@ -1598,7 +1621,7 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-ws");
   const sid = "sess_hidden_poll_000000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1606,7 +1629,7 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   `);
   const dbFile = join(dbDir, "db.sqlite");
   const seedText = (text: string) => {
-    const conn = new DatabaseSync(dbFile);
+    const conn = new DatabaseSync(dbFile, { timeout: 10000 });
     conn.exec(`DELETE FROM part WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM message WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM session WHERE id = '${sid}'`);
@@ -1686,6 +1709,9 @@ test.describe("agent bridge engine (Path 2)", () => {
         E2E_PORT: String(AGENT_PORT),
         ZCODE_BRIDGE_ENGINE: "agent",
         ZCODE_CLI_ENTRY: j(repoRoot, "tests", "fixtures", "fake-agent-server.mjs"),
+        // CI has no desktop install / staged bundle — point the agent
+        // engine at the fixture builtin provider config
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: j(repoRoot, "tests", "fixtures", "zcode-builtin-reasoning.json"),
         FAKE_SCENARIO_FILE: scenarioFile,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -1851,10 +1877,13 @@ test("composer exposes a reasoning picker for multi-level models and sends the c
   await expect(picker).toBeVisible({ timeout: 8000 });
   await expect(picker).toHaveText(/Auto/);
 
-  // choose "max" and verify the aria state
+  // choose "max" on the thinking slider (levels low/high/max)
   await picker.click();
-  await page.getByRole("menuitemradio", { name: /^max/ }).click();
+  const slider = page.getByLabel("Thinking level slider");
+  await expect(slider).toBeVisible();
+  await slider.fill("2");
   await expect(picker).toHaveText(/max/);
+  await page.keyboard.press("Escape");
 
   // send and assert the choice rides on the POST
   const input = page.getByLabel("Message Zcode");

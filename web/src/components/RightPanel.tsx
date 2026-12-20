@@ -3,8 +3,8 @@
 // lines). Capability states render as honest empty/clean-tree panels.
 import { useEffect, useMemo, useState } from "react";
 import {
-  CheckCircle2, ChevronDown, CircleDot, Code2, Eye, FileCode2, FileDiff, FolderClosed, GitBranch,
-  Globe, ListChecks, ListTree, LoaderCircle, Maximize2, Minimize2, Monitor, PanelBottom, Play, RefreshCw, Smartphone, Target, Workflow,
+  CheckCircle2, ChevronDown, CircleDot, Code2, FileCode2, FileDiff, FolderClosed, GitBranch,
+  Globe, ListChecks, X, ListTree, LoaderCircle, Maximize2, Minimize2, Monitor, PanelBottom, Play, RefreshCw, Smartphone, Target, Workflow,
 } from "lucide-react";
 import { IconButton, relativeTime } from "../ui";
 import { IssueInspector, useGithubIssue } from "./IssueInspector";
@@ -72,7 +72,8 @@ export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleEx
   /** open conversation — scopes the workflow artifacts tab (null = fresh chat) */
   sessionId?: string | null;
 }) {
-  const [tab, setTab] = useState<Tab>("overview");
+  const [tab, setTabState] = useState<Tab>(() => (localStorage.getItem("zcode-right-tab") as Tab) || "overview");
+  const setTab = (t: Tab) => { setTabState(t); localStorage.setItem("zcode-right-tab", t); };
   const [mobile, setMobile] = useState(false);
   const showIssuesTab = issues.length > 0 || !!selectedIssue;
   const selectedIssueKey = selectedIssue ? issueKey(selectedIssue) : "";
@@ -120,11 +121,11 @@ export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleEx
               {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
             </IconButton>
           )}
-          <IconButton label="Close panel" className="pane-back-button" onClick={onCollapse}><Eye size={14} /></IconButton>
+          <IconButton label="Close panel" className="pane-back-button" onClick={onCollapse}><X size={14} /></IconButton>
         </div>
       </div>
       {tab === "overview" && (
-        <OverviewTab cwd={cwd} branch={branchProp} goal={goal} runBusy={runBusy} runStartedAt={runStartedAt} sessionTitle={sessionTitle} todos={todos}
+        <OverviewTab cwd={cwd} branch={branchProp} goal={goal} runBusy={runBusy} runStartedAt={runStartedAt} sessionTitle={sessionTitle} todos={todos} client={client} sessionId={sessionId}
           goChanges={() => setTab("changes")} goFiles={() => setTab("code")} />
       )}
       {tab === "preview" && previewCap?.enabled && <PreviewTab cwd={cwd} mobile={mobile} onMobile={setMobile} cap={previewCap} />}
@@ -210,7 +211,7 @@ function IssueListRow({ client, ref_, active, onSelect }: {
 // next" from REAL state — conversation identity, run status, goal — and
 // routes to Changes/Files. Selection-driven details open from there.
 
-function OverviewTab({ cwd, branch, goal, runBusy, runStartedAt, sessionTitle, todos, goChanges, goFiles }: {
+function OverviewTab({ cwd, branch, goal, runBusy, runStartedAt, sessionTitle, todos, goChanges, goFiles, client, sessionId }: {
   cwd: string;
   branch?: string | null;
   goal: Goal;
@@ -218,6 +219,8 @@ function OverviewTab({ cwd, branch, goal, runBusy, runStartedAt, sessionTitle, t
   runStartedAt: number | null;
   sessionTitle?: string;
   todos?: TodoItem[];
+  client: ApiClient;
+  sessionId?: string | null;
   goChanges: () => void;
   goFiles: () => void;
 }) {
@@ -238,6 +241,7 @@ function OverviewTab({ cwd, branch, goal, runBusy, runStartedAt, sessionTitle, t
       </div>
       <GoalPanel goal={goal} runBusy={runBusy} runStartedAt={runStartedAt} />
       <ProgressPanel todos={todos} runBusy={runBusy} />
+      <AgentsPanel client={client} sessionId={sessionId} runBusy={runBusy} />
       <div className="overview-links">
         <button onClick={goChanges}><FileDiff size={14} /><span><b>Review changes</b><small>Working-tree diff, unified or split</small></span></button>
         <button onClick={goFiles}><FolderClosed size={14} /><span><b>Browse files</b><small>Read-only project files</small></span></button>
@@ -523,7 +527,7 @@ function ProgressPanel({ todos, runBusy }: { todos?: TodoItem[]; runBusy?: boole
               : t.status === "in_progress"
                 ? <LoaderCircle size={13} className="spin" />
                 : <span className="unchecked-step" />}
-            <span className="progress-text">{t.content}</span>
+            <details className="progress-detail"><summary className="progress-text">{t.content}</summary><p>{t.status === "in_progress" ? "Sedang jalan" : t.status} · {t.content}</p></details>
           </li>
         ))}
       </ul>
@@ -581,6 +585,37 @@ function GoalPanel({ goal, runBusy, runStartedAt }: { goal?: Goal; runBusy?: boo
           </li>
         </ul>
       )}
+    </div>
+  );
+}
+
+function AgentsPanel({ client, sessionId, runBusy }: { client: ApiClient; sessionId?: string | null; runBusy?: boolean }) {
+  const [agents, setAgents] = useState<{ id: string; label?: string; agentType?: string; model?: string; status: string; title?: string }[]>([]);
+  const [open, setOpen] = useState<string | null>(null);
+  const [detail, setDetail] = useState("");
+  useEffect(() => {
+    if (!sessionId) return;
+    let alive = true;
+    const load = () => client.session(sessionId, 1, 0).then((d) => { if (alive) setAgents(d.session.subagents || []); }).catch(() => {});
+    void load();
+    const t = setInterval(load, runBusy ? 5000 : 30000);
+    return () => { alive = false; clearInterval(t); };
+  }, [client, sessionId, runBusy]);
+  if (!agents.length) return null;
+  return (
+    <div className="progress-panel" aria-label="Sub agents">
+      <div className="progress-heading"><Workflow size={13} /><strong>Agents</strong><span className="goal-state">{agents.length}</span></div>
+      <ul className="progress-list">
+        {agents.map((a) => (
+          <li key={a.id} className="progress-item">
+            <button className="progress-text" style={{ textAlign: "left", background: "none", border: 0, color: "inherit", cursor: "pointer" }}
+              onClick={() => { setOpen(open === a.id ? null : a.id); setDetail("Memuat…"); client.session(a.id, 5, 0).then((d) => setDetail(d.transcript.map((t) => t.text).filter(Boolean).join("\n\n").slice(-2000) || "(belum ada hasil)")).catch((e) => setDetail(String(e))); }}>
+              {a.status === "running" || a.status === "in_progress" ? "● " : "○ "}{a.label || a.title || a.agentType || a.id} · {a.status}{a.model ? ` · ${a.model}` : ""}
+            </button>
+            {open === a.id && <pre style={{ whiteSpace: "pre-wrap", fontSize: 11 }}>{detail}</pre>}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

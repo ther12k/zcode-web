@@ -81,6 +81,11 @@ describe("linkifyIssueRefsHtml (over sanitized HTML)", () => {
     expect(out).toContain('data-issue-ref="github.com/ther12k/zcode-web#46"');
   });
 
+  it("linkifies every sibling text node (no live-tree skip)", () => {
+    const out = linkifyIssueRefsHtml("<p>#41</p><p>#42</p><p>#43</p><p>#44</p>", opts);
+    for (const n of [41, 42, 43, 44]) expect(out).toContain(`data-issue-ref="github.com/ther12k/zcode-web#${n}"`);
+  });
+
   it("returns the input unchanged when nothing matches", () => {
     const html = "<p>plain #word &amp; # entity text</p>";
     expect(linkifyIssueRefsHtml(html, opts)).toBe(html);

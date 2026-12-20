@@ -16,12 +16,12 @@ function query(sql, params = []) {
       throw Object.assign(new Error("session database not found at " + dbPath), { code: "DB_MISSING" });
     }
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
     } catch (openErr) {
       // readonly open can fail while the CLI holds a write lock in WAL edge
       // cases — retry through a normal connection before giving up
       try {
-        db = new DatabaseSync(dbPath);
+        db = new DatabaseSync(dbPath, { timeout: 5000 });
       } catch {
         throw Object.assign(new Error("session database could not be opened: " + openErr.message), { code: "DB_OPEN_FAILED" });
       }
