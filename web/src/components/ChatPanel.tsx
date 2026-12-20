@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, Globe, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit, Braces, Bot, Swords} from "lucide-react";
 import { ZLogo, IconButton, Markdown, CheckMark, useDialogA11y, overlayOpen, relativeTime, formatBytes } from "../ui";
 import { randomUUID } from "../lib/uuid";
-import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type QueuedSend, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
+import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type FailedQueuedSend, type QueuedSend, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
 import { PermissionCard } from "./PermissionCard";
 import { UserInputCard } from "./UserInputCard";
 import { isTerminal } from "../state/run";
@@ -167,6 +167,9 @@ export function ChatPanel({
   // ZWUI-101: sends queued SERVER-side (other tab/writer, or this tab after
   // refresh) — chips come from the server, so they survive reload
   const [serverQueue, setServerQueue] = useState<QueuedSend[]>([]);
+  // Dot round4 P2: SESSION_REPLACED failed prompt cards — preserved until
+  // the user explicitly restores to composer or dismisses (never forwarded)
+  const [failedQueue, setFailedQueue] = useState<FailedQueuedSend[]>([]);
   // ZWUI-104: inline edit of a server-queued send in the queue panel
   const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
@@ -244,7 +247,7 @@ export function ChatPanel({
     setHistory({ turns: d.transcript, total: d.total, hasMore: d.hasMore });
     setSessionTokensTotal(d.tokensTotal ?? null);
     setContextTokens(d.contextTokens ?? null);
-    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     setWorkedMs(d.workedMs ?? 0);
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
@@ -270,7 +273,7 @@ export function ChatPanel({
       if (!changed && cur.total === d.total && cur.hasMore === d.hasMore) return cur;
       return { turns: merged, total: d.total, hasMore: d.hasMore };
     });
-    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     if (d.workedMs != null) setWorkedMs(d.workedMs);
     if (d.tokensTotal != null) setSessionTokensTotal(d.tokensTotal);
@@ -369,9 +372,9 @@ export function ChatPanel({
   }, [sessionId, run.phase, client, mergeSessionPage]);
 
   useEffect(() => {
-    if (!sessionId) { setServerQueue([]); return; }
+    if (!sessionId) { setServerQueue([]); setFailedQueue([]); return; }
     let alive = true;
-    const tick = () => { if (document.visibilityState !== "visible") return; void client.sessionQueue(sessionId).then((d) => { if (alive) setServerQueue(d.queue ?? []); }).catch(() => {}); };
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.sessionQueue(sessionId).then((d) => { if (alive) { setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []); } }).catch(() => {}); };
     tick();
     const t = setInterval(tick, 4000);
     return () => { alive = false; clearInterval(t); };
@@ -386,14 +389,37 @@ export function ChatPanel({
     return realtime.subscribe((event) => {
       if (event.type === "resync") {
         if (document.visibilityState !== "visible") return;
-        void client.sessionQueue(sessionId).then((d) => setServerQueue(d.queue ?? [])).catch(() => {});
+        void client.sessionQueue(sessionId).then((d) => { setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []); }).catch(() => {});
         setSyncTick((t) => t + 1);
         return;
       }
       const mine = event.sessionId === sessionId
         || (event.type === "session.updated" && (event.sessionIds || []).includes(sessionId));
       if (!mine) return;
-      if (event.type === "queue.changed" && event.queue) setServerQueue(event.queue);
+      if (event.type === "queue.changed" && event.queue) {
+        setServerQueue(event.queue);
+        if (event.failedQueue) setFailedQueue(event.failedQueue);
+      }
+      // Dot round4 P2: a queued send settled SESSION_REPLACED must surface
+      // as a failed prompt card in THIS view too — job.done alone only
+      // refreshed the transcript, where the unsent prompt has no entry.
+      if (event.type === "job.done" && event.code === "SESSION_REPLACED" && event.jobId) {
+        const card: FailedQueuedSend = {
+          jobId: event.jobId,
+          sessionId,
+          replacementSessionId: typeof event.replacementSessionId === "string" ? event.replacementSessionId : null,
+          code: "SESSION_REPLACED",
+          text: typeof event.text === "string" ? event.text : "",
+          model: typeof event.model === "string" ? event.model : null,
+          mode: typeof event.mode === "string" ? event.mode : "",
+          reasoningLevel: typeof event.reasoningLevel === "string" ? event.reasoningLevel : null,
+          error: typeof event.error === "string" ? event.error : "This queued message was not sent.",
+          createdAt: event.at,
+          failedAt: event.at,
+        };
+        setFailedQueue((all) => all.some((x) => x.jobId === card.jobId) ? all : [...all, card]);
+        setServerQueue((all) => all.filter((x) => x.jobId !== card.jobId));
+      }
       // hidden tab: no fetches (ZWUI-101/103 discipline) — the queue
       // snapshot above is local state; transcript/subagent refresh waits
       // for the visibility-return sync. job.started/done need no queue
@@ -1953,6 +1979,59 @@ export function ChatPanel({
           </div>
         )}
         <div className={`composer ${busy ? "composer-working" : ""}`}>
+          {failedQueue.length > 0 && (
+            <div className="queued-prompts failed-queue" role="alert" aria-label="Failed queued sends">
+              <span className="queued-prompts-label">
+                {failedQueue.length} queued message{failedQueue.length === 1 ? "" : "s"} not sent — this chat was replaced, nothing was forwarded
+              </span>
+              <div className="queued-prompts-list">
+                {failedQueue.map((f) => (
+                  <span className="queued-prompt-chip failed-prompt-card" key={f.jobId} title={f.error}>
+                    <span className="queued-prompt-text">{f.text.slice(0, 120)}{f.text.length > 120 ? "…" : ""}</span>
+                    <span className="queued-prompt-meta">{f.model || "session model"}{f.mode ? ` · ${f.mode}` : ""}</span>
+                    {f.replacementSessionId && (
+                      <button type="button" className="queued-item-save"
+                        aria-label={`Retry failed queued message in the new chat: ${f.text.slice(0, 20)}`}
+                        onClick={() => {
+                          // explicit retry decision: only this click forwards
+                          // the prompt into the replacement chat
+                          void client.chat({
+                            text: f.text,
+                            sessionId: f.replacementSessionId,
+                            cwd,
+                            mode: f.mode || mode,
+                            model: f.model || undefined,
+                            reasoningLevel: f.reasoningLevel || undefined,
+                            requestId: randomUUID(),
+                          }).then(() => {
+                            setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
+                            void client.dismissFailedQueued(f.jobId).catch(() => {});
+                          }).catch(() => { /* card stays for another decision */ });
+                        }}>Retry in new chat</button>
+                    )}
+                    <button type="button" className="queued-item-save"
+                      aria-label={`Restore failed queued message to composer: ${f.text.slice(0, 20)}`}
+                      onClick={() => {
+                        // explicit retry decision: back into the composer,
+                        // the user chooses where/whether to resend
+                        setInput((cur) => cur.trim() ? `${cur}\n\n${f.text}` : f.text);
+                        touchDraft();
+                        setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
+                        void client.dismissFailedQueued(f.jobId).catch(() => {});
+                        textarea.current?.focus();
+                      }}>Restore to composer</button>
+                    <button type="button" className="queued-item-remove"
+                      aria-label={`Dismiss failed queued message: ${f.text.slice(0, 20)}`}
+                      onClick={() => {
+                        void client.dismissFailedQueued(f.jobId)
+                          .then(() => setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId)))
+                          .catch(() => {});
+                      }}>✕</button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {serverQueue.length > 0 && (
             <div className="queued-prompts queue-panel" aria-live="polite" aria-label="Queued sends">
               <span className="queued-prompts-label">

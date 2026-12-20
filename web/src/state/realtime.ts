@@ -8,7 +8,7 @@
 // event so listeners refetch REST state instead of trusting a partial
 // stream. Status + last-event time feed the connection dot.
 
-import type { QueuedSend } from "../api/client";
+import type { FailedQueuedSend, QueuedSend } from "../api/client";
 
 export type RealtimeEvent = {
   seq: number;
@@ -19,6 +19,7 @@ export type RealtimeEvent = {
   jobId?: string;
   status?: string;
   queue?: QueuedSend[];
+  failedQueue?: FailedQueuedSend[];
   lineType?: string | null;
   tokens?: number | null;
   [key: string]: unknown;

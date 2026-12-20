@@ -874,6 +874,27 @@ test("replacement: queued old-owner send settles visibly; consented one dispatch
     assert.equal(j2.lines.at(-1)?.code, "SESSION_REPLACED", "visible terminal done event");
     assert.equal(mgr.queueForSession("sess_old_missing").length, 0, "old-owner queue drained");
     assert.deepEqual(host.sent, [["sess_new", "first consented"]], "second send never forwarded");
+    // Dot round4 P2: the unsent prompt survives as a visible failed card
+    // for viewers of the OLD session (refresh/late-join included), and the
+    // realtime job.done carries text/error/replacement for live viewers
+    const cards = mgr.failedForSession("sess_old_missing");
+    assert.equal(cards.length, 1, "failed prompt card preserved");
+    assert.equal(cards[0].jobId, j2.id);
+    assert.equal(cards[0].text, "second queued");
+    assert.equal(cards[0].code, "SESSION_REPLACED");
+    assert.equal(cards[0].replacementSessionId, "sess_new");
+    assert.match(cards[0].error, /not forwarded/);
+    const doneEv = mgr.realtime.buffer.find((e) => e.type === "job.done" && e.jobId === j2.id);
+    assert.equal(doneEv?.code, "SESSION_REPLACED");
+    assert.equal(doneEv?.text, "second queued", "live viewer gets the prompt text");
+    assert.equal(doneEv?.replacementSessionId, "sess_new");
+    assert.match(doneEv?.error || "", /not forwarded/);
+    const queueEv = mgr.realtime.buffer.filter((e) => e.type === "queue.changed" && e.sessionId === "sess_old_missing").at(-1);
+    assert.equal(queueEv?.failedQueue?.length, 1, "queue snapshot carries the failed card");
+    // explicit user decision clears the card for every viewer
+    assert.equal(mgr.dismissFailedQueued(j2.id), true);
+    assert.equal(mgr.failedForSession("sess_old_missing").length, 0);
+    assert.equal(mgr.dismissFailedQueued(j2.id), false, "second dismiss is a no-op");
     completeTurn(host, "sess_new");
     await waitFor(() => j1.status === "succeeded", 5000, "first job completes");
     assert.equal(mgr.queueForSession("sess_old_missing").length, 0);
@@ -945,4 +966,77 @@ test("idempotency: changed confirmNewSession conflicts, new-key retry starts", a
     fn({ method: "session/event", params: { sessionId: "sess_held", type: "turn.completed", payload: {} } });
   }
   await waitFor(() => j2.status === "succeeded", 5000, "retry completes");
+});
+
+// Dot round4 P2: resumed-session mode reconcile uses the ACTUAL runtime
+// mode. A Plan follow-up on an existing Build session must apply setMode
+// BEFORE the turn; a rejected transition fails before send (never sends
+// with the prior mode's behavior). Fake host = real AgentHost over a stub
+// protocol client, so ensureSession/setMode/send are the production paths.
+test("mode reconcile: Plan applied before turn on Build session; rejected setMode sends nothing", async () => {
+  const mkHost = ({ setModeError = null, reportedMode = "build" } = {}) => {
+    const host = Object.create(AgentHost.prototype);
+    host.cwd = ROOT; host.sessions = new Map(); host.modelLevels = new Map();
+    host.listeners = new Set(); host.log = () => {};
+    host.pendingPermissions = new Map(); host.pendingUserInputs = new Map();
+    host.frames = [];
+    host.client = { request: async (method, params) => {
+      host.frames.push([method, params]);
+      if (method === "session/resume") {
+        return { sessionId: params.sessionId, projection: { mode: reportedMode, model: { available: [] } } };
+      }
+      if (method === "session/read") {
+        return { sessionId: params.sessionId, projection: { mode: reportedMode, model: { available: [] } } };
+      }
+      if (method === "session/setMode" && setModeError) throw setModeError;
+      return {};
+    } };
+    return host;
+  };
+
+  // Plan follow-up on a Build session: setMode(plan) precedes session/send
+  {
+    const host = mkHost();
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_build", cwd: ROOT, mode: "plan" });
+    await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send after setMode");
+    const methods = host.frames.map(([m]) => m);
+    assert.ok(methods.indexOf("session/setMode") !== -1, "setMode was applied");
+    assert.ok(methods.indexOf("session/setMode") < methods.indexOf("session/send"), "setMode before the turn");
+    assert.equal(host.frames.find(([m]) => m === "session/setMode")[1].mode, "plan");
+    assert.equal(host.sessions.get("sess_build")?.mode, "plan", "cache holds confirmed mode");
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId: "sess_build", type: "turn.completed", payload: {} } });
+    }
+    await waitFor(() => job.status === "succeeded", 5000, "plan turn completes");
+  }
+
+  // rejected transition: job fails visibly, session/send never happens
+  {
+    const host = mkHost({ setModeError: new Error("mode locked") });
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_build", cwd: ROOT, mode: "plan" });
+    await waitFor(() => job.status === "failed", 5000, "job fails before send");
+    assert.match(job.error, /Could not switch session to plan mode/);
+    assert.match(job.error, /NOT sent/);
+    assert.equal(host.frames.some(([m]) => m === "session/send"), false, "no send on rejected transition");
+    assert.equal(host.sessions.get("sess_build")?.mode, null, "cache invalidated after rejection");
+  }
+
+  // unknown actual mode (wire reports none, no prior cache): still applies
+  {
+    const host = mkHost({ reportedMode: undefined });
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_unknown_mode", cwd: ROOT, mode: "plan" });
+    await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send after confirming mode");
+    assert.ok(host.frames.some(([m, p]) => m === "session/setMode" && p.mode === "plan"),
+      "unknown mode forces explicit setMode");
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId: "sess_unknown_mode", type: "turn.completed", payload: {} } });
+    }
+    await waitFor(() => job.status === "succeeded", 5000, "turn completes");
+  }
 });

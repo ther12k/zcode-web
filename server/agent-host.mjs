@@ -126,6 +126,24 @@ export function isSessionNotFoundError(e) {
     (typeof c === "string" && SESSION_NOT_FOUND_CODES.has(c.trim().toLowerCase())));
 }
 
+// Dot round4 P2: the ACTUAL runtime mode of a resumed session, as reported
+// by the CLI itself (resume/read result), never the mode the caller merely
+// requested. Returns null when the wire does not say — unknown must force
+// an explicit setMode before send, not a silent assumption.
+const KNOWN_MODES = new Set(["plan", "build", "edit", "yolo"]);
+export function actualModeFrom(result) {
+  const candidates = [
+    result?.projection?.mode,
+    result?.projection?.session?.mode,
+    result?.session?.mode,
+    result?.mode,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && KNOWN_MODES.has(c)) return c;
+  }
+  return null;
+}
+
 export class AgentHost {
   constructor({ cwd, cliNode, cliEntry, zcodeHome, stderrSink, log }) {
     this.cwd = cwd;
@@ -590,7 +608,14 @@ export class AgentHost {
       for (const timeoutMs of [30_000, 90_000]) {
         try {
           const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf }, timeoutMs);
-          this.sessions.set(resumeId, { mode });
+          // Dot round4 P2: resume keeps the session's PRIOR runtime mode.
+          // Cache only what the CLI reports (or the last mode we confirmed
+          // on this host); caching the requested mode here made the
+          // caller's reconcile a no-op and sent Plan follow-ups with the
+          // prior Build behavior. Unknown stays null → setMode pre-send.
+          this.sessions.set(resumeId, {
+            mode: actualModeFrom(r) ?? this.sessions.get(resumeId)?.mode ?? null,
+          });
           captureLevels(r, resumeId);
           sessionId = resumeId;
           lastErr = null;
@@ -628,7 +653,8 @@ export class AgentHost {
       });
       sessionId = r?.sessionId ?? r?.session?.sessionId;
       if (!sessionId) throw new Error("agent-server did not return a sessionId");
-      this.sessions.set(sessionId, { mode });
+      // create applies the requested mode itself; a reported actual wins
+      this.sessions.set(sessionId, { mode: actualModeFrom(r) ?? mode ?? null });
       captureLevels(r, sessionId);
     }
     // session/event delivery is OPT-IN: without a subscription the terminal
@@ -639,11 +665,24 @@ export class AgentHost {
     // deterministic model metadata (reasoning levels) before the first send
     const read = await this.client.request("session/read", { sessionId }).catch(() => null);
     captureLevels(read, sessionId);
+    // freshest runtime truth we have: if the read reports a mode (e.g. the
+    // desktop changed it between turns), it overrides our cached value so
+    // the caller's pre-send reconcile compares against reality
+    const reported = actualModeFrom(read);
+    if (reported) this.sessions.set(sessionId, { mode: reported });
     return { sessionId, resumed: Boolean(resumeId && sessionId === resumeId) };
   }
 
   async setMode(sessionId, mode) {
-    await this.client.request("session/setMode", { sessionId, mode });
+    try {
+      await this.client.request("session/setMode", { sessionId, mode });
+    } catch (e) {
+      // transition unconfirmed: forget the cached mode so a retry must
+      // re-apply instead of trusting a stale value
+      if (this.sessions.has(sessionId)) this.sessions.set(sessionId, { mode: null });
+      throw e;
+    }
+    this.sessions.set(sessionId, { mode });
   }
 
   async send(sessionId, content, modelSelection) {

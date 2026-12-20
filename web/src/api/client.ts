@@ -215,6 +215,9 @@ export type SessionDetail = {
   activeJobId?: string | null;
   /** ZWUI-101: server-side queued sends, oldest first (refresh-persistent) */
   queue?: QueuedSend[];
+  /** Dot round4 P2: queued sends settled SESSION_REPLACED, kept as visible
+   *  failed prompt cards until the user restores/dismisses them */
+  failedQueue?: FailedQueuedSend[];
   /** completed-turn working time (turn_usage sum) — desktop's "Worked for" */
   workedMs?: number | null;
   /** the agent's todo checklist (todo table) — the desktop's Progress list */
@@ -230,6 +233,20 @@ export type QueuedSend = {
   mode: string;
   reasoningLevel: string | null;
   createdAt: number;
+};
+
+export type FailedQueuedSend = {
+  jobId: string;
+  sessionId: string;
+  replacementSessionId: string | null;
+  code: string;
+  text: string;
+  model: string | null;
+  mode: string;
+  reasoningLevel: string | null;
+  error: string;
+  createdAt: number;
+  failedAt: number;
 };
 
 export type JobStatus = {
@@ -426,9 +443,13 @@ export class ApiClient {
     return this.request<JobStatus>(`/api/jobs/${jobId}`);
   }
   sessionQueue(id: string) {
-    return this.request<{ sessionId: string; activeJobId: string | null; queue: QueuedSend[] }>(
+    return this.request<{ sessionId: string; activeJobId: string | null; queue: QueuedSend[]; failedQueue?: FailedQueuedSend[] }>(
       `/api/sessions/${encodeURIComponent(id)}/queue`,
     );
+  }
+  /** Dot round4 P2: user decided on a SESSION_REPLACED failed card. */
+  dismissFailedQueued(jobId: string) {
+    return this.request<{ ok: boolean }>(`/api/jobs/${jobId}/failed-queued`, { method: "DELETE" });
   }
   /** ZWUI-104: edit a still-queued send from the queue panel. */
   editQueuedSend(jobId: string, text: string) {

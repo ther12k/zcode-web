@@ -856,6 +856,8 @@ async function handleApi(req, res, url) {
       activeJobId: jobs.activeJobForSession(session.id)?.id ?? null,
       // ZWUI-101: server-side queued sends (refresh-persistent chips)
       queue: jobs.queueForSession(session.id),
+      // Dot round4 P2: SESSION_REPLACED failed prompt cards for this session
+      failedQueue: jobs.failedForSession(session.id),
       // completed-turn working time (the desktop's "Worked for …" figure);
       // the live turn's elapsed time is added client-side
       workedMs,
@@ -1420,6 +1422,7 @@ async function handleApi(req, res, url) {
       sessionId: queueMatch[1],
       activeJobId: jobs.activeJobForSession(queueMatch[1])?.id ?? null,
       queue: jobs.queueForSession(queueMatch[1]),
+      failedQueue: jobs.failedForSession(queueMatch[1]),
     });
   }
 
@@ -1720,6 +1723,14 @@ async function handleApi(req, res, url) {
     const queue = jobs.editQueued(queuedEditMatch[1], text);
     if (!queue) return sendJson(res, 404, { error: "queued job not found" });
     return sendJson(res, 200, { ok: true, queue });
+  }
+
+  // Dot round4 P2: explicit user decision on a SESSION_REPLACED failed
+  // prompt card (restored to composer / dismissed) clears it for viewers
+  const failedDismissMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/failed-queued$/);
+  if (failedDismissMatch && req.method === "DELETE") {
+    const dismissed = jobs.dismissFailedQueued(failedDismissMatch[1]);
+    return sendJson(res, dismissed ? 200 : 404, dismissed ? { ok: true } : { error: "failed queued card not found" });
   }
 
 

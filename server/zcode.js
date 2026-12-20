@@ -168,6 +168,11 @@ export class JobManager {
     // Server-side (not tab state) so queued messages survive refresh and
     // are visible to every viewer; dispatched in order on terminal.
     this.sessionQueues = new Map(); // sessionId -> [{ job, opts }]
+    // Dot round4 P2: queued sends settled SESSION_REPLACED stay visible as
+    // failed prompt cards for viewers of the OLD session (the prompt has no
+    // transcript entry there) until the user explicitly restores/dismisses
+    // or the retention window passes. sessionId -> [card], oldest first.
+    this.failedQueued = new Map();
     // ZWUI-104: one realtime bus for every session/job/queue transition,
     // so any open web view follows live instead of polling (see realtime.js)
     this.realtime = new RealtimeBus();
@@ -236,6 +241,27 @@ export class JobManager {
     }));
   }
 
+  /** Dot round4 P2: failed queued prompt cards for a session (oldest
+   *  first) — a viewer opening/refreshing the old session still sees the
+   *  unsent prompt and can explicitly restore or dismiss it. */
+  failedForSession(sessionId) {
+    return (this.failedQueued.get(sessionId) || []).map((c) => ({ ...c }));
+  }
+
+  /** Explicit user decision on a failed card (restored to composer or
+   *  dismissed): remove it so no viewer keeps seeing a decided prompt. */
+  dismissFailedQueued(jobId) {
+    for (const [sessionId, cards] of this.failedQueued) {
+      const i = cards.findIndex((c) => c.jobId === jobId);
+      if (i === -1) continue;
+      cards.splice(i, 1);
+      if (!cards.length) this.failedQueued.delete(sessionId);
+      this.emitQueue(sessionId);
+      return true;
+    }
+    return false;
+  }
+
   /** ZWUI-104: publish a job lifecycle event on the realtime bus. */
   emitJob(type, job, extra = {}) {
     this.realtime.publish(type, {
@@ -255,6 +281,7 @@ export class JobManager {
     this.realtime.publish("queue.changed", {
       sessionId,
       queue: this.queueForSession(sessionId),
+      failedQueue: this.failedForSession(sessionId),
     });
   }
 
@@ -330,7 +357,36 @@ export class JobManager {
       };
       job.lines.push(done);
       job.publish(done);
-      this.emitJob("job.done", job, { exitCode: null, code: "SESSION_REPLACED" });
+      // Dot round4 P2: preserve the unsent prompt as a visible failed card
+      // for viewers of the old session — the queue chip disappearing with
+      // no transcript entry read as silent loss. The card (and the realtime
+      // event) carry the full text so the user can explicitly restore it
+      // to the composer; nothing is forwarded automatically.
+      const card = {
+        jobId: job.id,
+        sessionId: ownerSessionId,
+        replacementSessionId: replacementSessionId || null,
+        code: "SESSION_REPLACED",
+        text: String(job.text || ""),
+        model: job.modelRef,
+        mode: job.mode,
+        reasoningLevel: job.reasoningLevel,
+        error: job.error,
+        createdAt: job.createdAt,
+        failedAt: Date.now(),
+      };
+      const cards = this.failedQueued.get(ownerSessionId) || [];
+      cards.push(card);
+      while (cards.length > 20) cards.shift();
+      this.failedQueued.set(ownerSessionId, cards);
+      setTimeout(() => this.dismissFailedQueued(job.id), config.jobRetentionMs).unref();
+      this.emitJob("job.done", job, {
+        exitCode: null,
+        code: "SESSION_REPLACED",
+        error: job.error,
+        text: card.text,
+        replacementSessionId: card.replacementSessionId,
+      });
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
       settled++;
     }
@@ -815,11 +871,23 @@ export class JobManager {
         this.settleReplacedQueue(job.queueOwnerSessionId, sessionId);
       }
       // follow-ups may change the mode (the UI sends it with every message);
-      // resume keeps the session's old mode, so reconcile before sending
+      // resume keeps the session's old mode, so reconcile before sending.
+      // Dot round4 P2: the cache now holds the ACTUAL runtime mode (or null
+      // when unknown) — a mismatch/unknown forces setMode, and a rejected
+      // transition fails the job BEFORE send instead of silently sending
+      // with the prior mode's behavior (e.g. Plan ask running as Build).
       const stored = host.sessions.get(sessionId);
-      if (mode && stored && stored.mode !== mode) {
-        await host.setMode(sessionId, mode).catch(() => {});
-        stored.mode = mode;
+      if (mode && stored?.mode !== mode) {
+        try {
+          await host.setMode(sessionId, mode);
+        } catch (e) {
+          throw new Error(
+            `Could not switch session to ${mode} mode (${e?.message || e}). ` +
+            "Your message was NOT sent — retry sending.",
+          );
+        }
+        if (stored) stored.mode = mode;
+        else host.sessions.set(sessionId, { mode });
       }
       if (!resumed && !job.resumeSessionId) {
         record({ kind: "line", line: { type: "session.created", sessionId, payload: {} } });

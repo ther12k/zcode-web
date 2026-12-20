@@ -1402,3 +1402,9 @@ body.is-col-resizing .workspace-main{pointer-events:none}
 .project-shell-keys>button{flex-shrink:0;min-width:38px;min-height:32px;border:1px solid #3d413c;border-radius:5px;background:#22241f;color:#c9cec7;font-size:11.5px;font-family:ui-monospace,Consolas,monospace}
 @media(pointer:coarse){.project-shell-keys{display:flex}}
 @media(max-width:560px){.project-shell{max-height:62dvh}.project-shell-cwd{display:none}}
+
+/* Dot round4 P2: SESSION_REPLACED failed prompt cards */
+.failed-queue{border-color:#7a4a42;background:#33241f;color:#e0b8ac}
+.failed-prompt-card{background:#3d2a24;border-color:#6e463c;color:#ecc9bc;max-width:100%;flex-wrap:wrap}
+.failed-queue .queued-item-save{background:#4a332b;border:1px solid #7a4a42;color:#f0d5ca;border-radius:3px;padding:1px 6px;font-size:10.5px;cursor:pointer;white-space:nowrap}
+.failed-queue .queued-item-save:hover{background:#5a3f35}
