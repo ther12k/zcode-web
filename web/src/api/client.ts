@@ -244,6 +244,11 @@ export type FailedQueuedSend = {
   model: string | null;
   mode: string;
   reasoningLevel: string | null;
+  attachments?: string[];
+  cwd?: string;
+  retryJobId?: string | null;
+  retryStatus?: string | null;
+  retryError?: string | null;
   error: string;
   createdAt: number;
   failedAt: number;
@@ -448,6 +453,12 @@ export class ApiClient {
     );
   }
   /** Dot round4 P2: user decided on a SESSION_REPLACED failed card. */
+  /** Dot round5 P2: server-idempotent retry per failed-job identity. */
+  retryFailedQueued(jobId: string, cwd?: string) {
+    return this.request<{ jobId: string; sessionId: string | null; status: string; queued: boolean; replayed: boolean }>(
+      `/api/jobs/${jobId}/failed-queued/retry`, { method: "POST", body: JSON.stringify({ cwd }) },
+    );
+  }
   dismissFailedQueued(jobId: string) {
     return this.request<{ ok: boolean }>(`/api/jobs/${jobId}/failed-queued`, { method: "DELETE" });
   }

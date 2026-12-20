@@ -1040,3 +1040,74 @@ test("mode reconcile: Plan applied before turn on Build session; rejected setMod
     await waitFor(() => job.status === "succeeded", 5000, "turn completes");
   }
 });
+
+// Dot round5 P2 (exception beyond cap): stale cached mode must not skip
+// setMode when resume/read report no mode; failed-card retry is
+// idempotent per failed job, preserves attachments, and the card is
+// retained when the accepted retry terminally fails.
+test("round5: cache-filled unknown mode forces setMode; retry idempotent + card retained on failure", async () => {
+  // cache says plan, wire reports NOTHING, request is plan: a stale-cache
+  // implementation would skip setMode — production must confirm fresh.
+  const host = Object.create(AgentHost.prototype);
+  host.cwd = ROOT; host.sessions = new Map([["sess_stale", { mode: "plan" }]]);
+  host.modelLevels = new Map(); host.listeners = new Set(); host.log = () => {};
+  host.pendingPermissions = new Map(); host.pendingUserInputs = new Map(); host.frames = [];
+  host.client = { request: async (method, params) => {
+    host.frames.push([method, params]);
+    if (method === "session/resume" || method === "session/read") return { sessionId: params.sessionId, projection: { model: { available: [] } } };
+    return {};
+  } };
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+  const { job } = mgr.start({ text: "plan again", sessionId: "sess_stale", cwd: ROOT, mode: "plan" });
+  await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send");
+  assert.ok(host.frames.some(([m, p]) => m === "session/setMode" && p.mode === "plan"),
+    "unknown actual mode forces fresh setMode despite plan cache");
+  for (const fn of [...host.listeners]) fn({ method: "session/event", params: { sessionId: "sess_stale", type: "turn.completed", payload: {} } });
+  await waitFor(() => job.status === "succeeded", 5000, "turn completes");
+
+  // failed card with attachments, via real replacement settle
+  const stub = {
+    listeners: new Set(), sessions: new Map(), pendingPermissions: new Map(), pendingUserInputs: new Map(),
+    sent: [], ensureResolvers: [], ensureCalls: [],
+    ensureSession(opts) { stub.ensureCalls.push(opts); return new Promise((res) => stub.ensureResolvers.push(res)); },
+    async send(sid, text) { stub.sent.push([sid, text]); },
+    levelFor: () => null, refreshLevels: async () => null, stop: async () => {},
+    sweepInteractions: () => {}, setMode: async () => {},
+  };
+  const mgr2 = newManager();
+  mgr2.agentHosts = { hosts: new Map(), acquire: async () => stub, shutdownAll: async () => {} };
+  const att = [join(home, "uploads", "probe.png")];
+  const { job: j1 } = mgr2.start({ text: "first", sessionId: "sess_old_r5", cwd: ROOT, mode: "plan", confirmNewSession: true });
+  await waitFor(() => stub.ensureCalls.length === 1, 5000, "ensure");
+  const { job: j2, queued } = mgr2.start({ text: "with file", sessionId: "sess_old_r5", cwd: ROOT, mode: "plan", attachments: att });
+  assert.equal(queued, true);
+  stub.ensureResolvers[0]({ sessionId: "sess_new_r5", resumed: false });
+  await waitFor(() => j2.status === "failed", 5000, "settled");
+  const cards = mgr2.failedForSession("sess_old_r5");
+  assert.deepEqual(cards[0].attachments, att, "card preserves authorized attachment refs");
+  for (const fn of [...stub.listeners]) fn({ method: "session/event", params: { sessionId: "sess_new_r5", type: "turn.completed", payload: {} } });
+  await waitFor(() => j1.status === "succeeded", 5000, "first completes");
+
+  // retry twice (two viewers): SAME job, attachments carried, card kept
+  // (attachments route to prompt engine; cancel it to force terminal fail path via timeout-free settle)
+  const r1 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  const r2 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  assert.equal(r2.job.id, r1.job.id, "second viewer replays same retry job");
+  assert.equal(r2.replayed, true);
+  assert.deepEqual(r1.job.attachments, att, "retry job carries attachments");
+  assert.equal(mgr2.failedForSession("sess_old_r5").length, 1, "card retained while retry in flight");
+  assert.equal(mgr2.failedForSession("sess_old_r5")[0].retryJobId, r1.job.id);
+  // accepted-then-failed: terminal failure retains/recovery card
+  r1.job.error = "boom after accept"; r1.job.setStatus("failed");
+  const kept = mgr2.failedForSession("sess_old_r5");
+  assert.equal(kept.length, 1, "card retained after retry terminal failure");
+  assert.equal(kept[0].retryJobId, null);
+  assert.equal(kept[0].retryStatus, "failed");
+  assert.match(kept[0].retryError, /boom/);
+  // retry again = new attempt/job; success clears card
+  const r3 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  assert.notEqual(r3.job.id, r1.job.id, "post-failure retry is a new attempt");
+  r3.job.setStatus("succeeded");
+  assert.equal(mgr2.failedForSession("sess_old_r5").length, 0, "succeeded retry clears card");
+});

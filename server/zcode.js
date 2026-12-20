@@ -85,6 +85,10 @@ class Job {
     // session's previous model)
     this.modelRef = opts.model || null;
     this.reasoningLevel = opts.reasoningLevel || null;
+    // Dot round5 P2: authorized attachment refs ride on the job so a
+    // SESSION_REPLACED failed card can retry/restore WITH its files
+    this.attachments = [...(opts.attachments || [])];
+    this.onTerminal = null;
     this.lines = [];
     this.subscribers = new Set();
     // ZWUI-007: immutable status state machine
@@ -108,7 +112,11 @@ class Job {
     if (TERMINAL.has(this.status)) return;
     this.status = next;
     if (next === "running" && !this.startedAt) this.startedAt = Date.now();
-    if (TERMINAL.has(next)) this.finishedAt = Date.now();
+    if (TERMINAL.has(next)) {
+      this.finishedAt = Date.now();
+      const cb = this.onTerminal; this.onTerminal = null;
+      if (cb) { try { cb(this); } catch { /* terminal hooks must not break settle */ } }
+    }
   }
 
   publish(event) {
@@ -262,6 +270,61 @@ export class JobManager {
     return false;
   }
 
+  findFailedCard(jobId) {
+    for (const cards of this.failedQueued.values()) {
+      const card = cards.find((c) => c.jobId === jobId);
+      if (card) return card;
+    }
+    return null;
+  }
+
+  /** Dot round5 P2: retry a failed card IDEMPOTENTLY per failed-job
+   *  identity — two viewers (or a double-click) get the SAME retry job,
+   *  never two turns. The card is retained while the retry runs and if
+   *  it terminally fails (202 acceptance is not delivery); only a
+   *  succeeded retry (or explicit dismiss/restore) clears it. A retry
+   *  after a terminal failure is a new attempt under a new request id. */
+  retryFailedQueued(jobId, { cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl } = {}) {
+    const card = this.findFailedCard(jobId);
+    if (!card) return null;
+    if (!card.replacementSessionId) {
+      throw Object.assign(new Error("failed card has no replacement session to retry into"), { status: 409, code: "NO_REPLACEMENT_SESSION" });
+    }
+    if (card.retryJobId) {
+      const existing = this.jobs.get(card.retryJobId);
+      if (existing && !TERMINAL.has(existing.status)) return { job: existing, replayed: true, card: { ...card } };
+      if (existing?.status === "succeeded") return { job: existing, replayed: true, card: { ...card } };
+      card.retryJobId = null; // terminal failure: card retained, new attempt allowed
+    }
+    card.retryAttempt = (card.retryAttempt || 0) + 1;
+    const { job, queued, position } = this.start({
+      text: card.text,
+      sessionId: card.replacementSessionId,
+      cwd: cwd || card.cwd,
+      mode: mode || card.mode,
+      model: model ?? card.model,
+      reasoningLevel: reasoningLevel ?? card.reasoningLevel,
+      modelApiKey, modelBaseUrl,
+      attachments: [...(card.attachments || [])],
+      requestId: `failed-retry:${jobId}:${card.retryAttempt}`,
+    });
+    card.retryJobId = job.id;
+    card.retryStatus = job.status;
+    card.retryError = null;
+    job.onTerminal = (done) => {
+      if (done.status === "succeeded") { this.dismissFailedQueued(jobId); return; }
+      const c = this.findFailedCard(jobId);
+      if (!c) return;
+      c.retryJobId = null;
+      c.retryStatus = done.status;
+      c.retryError = done.error || `retry ${done.status}`;
+      this.emitQueue(c.sessionId);
+    };
+    if (TERMINAL.has(job.status)) job.onTerminal?.(job);
+    this.emitQueue(card.sessionId);
+    return { job, replayed: false, queued: !!queued, position, card: { ...card } };
+  }
+
   /** ZWUI-104: publish a job lifecycle event on the realtime bus. */
   emitJob(type, job, extra = {}) {
     this.realtime.publish(type, {
@@ -371,6 +434,12 @@ export class JobManager {
         model: job.modelRef,
         mode: job.mode,
         reasoningLevel: job.reasoningLevel,
+        attachments: [...(job.attachments || entry.opts?.attachments || [])],
+        cwd: job.cwd,
+        retryJobId: null,
+        retryStatus: null,
+        retryError: null,
+        retryAttempt: 0,
         error: job.error,
         createdAt: job.createdAt,
         failedAt: Date.now(),
@@ -385,6 +454,7 @@ export class JobManager {
         code: "SESSION_REPLACED",
         error: job.error,
         text: card.text,
+        attachments: card.attachments,
         replacementSessionId: card.replacementSessionId,
       });
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
@@ -445,7 +515,7 @@ export class JobManager {
     if (!config.allowedModes.includes(mode)) {
       throw Object.assign(new Error(`Mode "${mode}" not allowed`), { status: 400 });
     }
-    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel, confirmNewSession });
+    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel, confirmNewSession, attachments });
     if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
     this.jobs.set(job.id, job);
     // ZWUI-101: a send while this session's turn is running is ACCEPTED

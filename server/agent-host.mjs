@@ -608,14 +608,12 @@ export class AgentHost {
       for (const timeoutMs of [30_000, 90_000]) {
         try {
           const r = await this.client.request("session/resume", { sessionId: resumeId, ...dwf }, timeoutMs);
-          // Dot round4 P2: resume keeps the session's PRIOR runtime mode.
-          // Cache only what the CLI reports (or the last mode we confirmed
-          // on this host); caching the requested mode here made the
-          // caller's reconcile a no-op and sent Plan follow-ups with the
-          // prior Build behavior. Unknown stays null → setMode pre-send.
-          this.sessions.set(resumeId, {
-            mode: actualModeFrom(r) ?? this.sessions.get(resumeId)?.mode ?? null,
-          });
+          // Dot round4/5 P2: resume keeps the session's PRIOR runtime
+          // mode, which may have changed outside this host (desktop/CLI)
+          // since we last confirmed one. Cache ONLY what the CLI reports
+          // on THIS resume; a stale cached mode must never satisfy the
+          // caller's reconcile. Unknown stays null → setMode pre-send.
+          this.sessions.set(resumeId, { mode: actualModeFrom(r) });
           captureLevels(r, resumeId);
           sessionId = resumeId;
           lastErr = null;
@@ -670,6 +668,12 @@ export class AgentHost {
     // the caller's pre-send reconcile compares against reality
     const reported = actualModeFrom(read);
     if (reported) this.sessions.set(sessionId, { mode: reported });
+    else if (resumeId && sessionId === resumeId) {
+      // Dot round5 P2: neither resume nor read reported a mode — the
+      // actual mode is UNKNOWN, so any cached value is dropped and the
+      // caller must confirm via setMode before sending.
+      this.sessions.set(sessionId, { mode: null });
+    }
     return { sessionId, resumed: Boolean(resumeId && sessionId === resumeId) };
   }
 

@@ -170,6 +170,9 @@ export function ChatPanel({
   // Dot round4 P2: SESSION_REPLACED failed prompt cards — preserved until
   // the user explicitly restores to composer or dismisses (never forwarded)
   const [failedQueue, setFailedQueue] = useState<FailedQueuedSend[]>([]);
+  // Dot round5 P2: retry POST in flight per failed card — button disabled
+  // so a double-click cannot submit two turns (server is idempotent too)
+  const [retryingFailed, setRetryingFailed] = useState<Set<string>>(new Set());
   // ZWUI-104: inline edit of a server-queued send in the queue panel
   const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
@@ -413,6 +416,7 @@ export function ChatPanel({
           model: typeof event.model === "string" ? event.model : null,
           mode: typeof event.mode === "string" ? event.mode : "",
           reasoningLevel: typeof event.reasoningLevel === "string" ? event.reasoningLevel : null,
+          attachments: Array.isArray(event.attachments) ? event.attachments.filter((a): a is string => typeof a === "string") : [],
           error: typeof event.error === "string" ? event.error : "This queued message was not sent.",
           createdAt: event.at,
           failedAt: event.at,
@@ -1989,25 +1993,35 @@ export function ChatPanel({
                   <span className="queued-prompt-chip failed-prompt-card" key={f.jobId} title={f.error}>
                     <span className="queued-prompt-text">{f.text.slice(0, 120)}{f.text.length > 120 ? "…" : ""}</span>
                     <span className="queued-prompt-meta">{f.model || "session model"}{f.mode ? ` · ${f.mode}` : ""}</span>
+                    {(f.attachments?.length ?? 0) > 0 && (
+                      <span className="queued-prompt-meta">{f.attachments!.length} attachment{f.attachments!.length === 1 ? "" : "s"} preserved</span>
+                    )}
+                    {f.retryError && <span className="queued-prompt-meta">retry {f.retryStatus}: {f.retryError}</span>}
                     {f.replacementSessionId && (
                       <button type="button" className="queued-item-save"
+                        disabled={retryingFailed.has(f.jobId) || !!f.retryJobId}
                         aria-label={`Retry failed queued message in the new chat: ${f.text.slice(0, 20)}`}
                         onClick={() => {
-                          // explicit retry decision: only this click forwards
-                          // the prompt into the replacement chat
-                          void client.chat({
-                            text: f.text,
-                            sessionId: f.replacementSessionId,
-                            cwd,
-                            mode: f.mode || mode,
-                            model: f.model || undefined,
-                            reasoningLevel: f.reasoningLevel || undefined,
-                            requestId: randomUUID(),
-                          }).then(() => {
-                            setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
-                            void client.dismissFailedQueued(f.jobId).catch(() => {});
-                          }).catch(() => { /* card stays for another decision */ });
-                        }}>Retry in new chat</button>
+                          // Dot round5 P2: explicit retry decision, disabled
+                          // in flight; server idempotent per failed job.
+                          // 202 is acceptance, NOT delivery — the card
+                          // stays until the retry job terminally succeeds;
+                          // on terminal failure it remains for recovery.
+                          setRetryingFailed((all) => new Set(all).add(f.jobId));
+                          void client.retryFailedQueued(f.jobId, cwd).then(async (r) => {
+                            setFailedQueue((all) => all.map((x) => x.jobId === f.jobId ? { ...x, retryJobId: r.jobId, retryStatus: r.status, retryError: null } : x));
+                            for (let i = 0; i < 900; i++) {
+                              await new Promise((res) => setTimeout(res, 2000));
+                              const st = await client.job(r.jobId).catch(() => null);
+                              if (!st || !["succeeded", "failed", "cancelled", "timeout"].includes(st.status)) continue;
+                              const q = await client.sessionQueue(sessionId!).catch(() => null);
+                              if (q) setFailedQueue(q.failedQueue ?? []);
+                              else if (st.status === "succeeded") setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
+                              break;
+                            }
+                          }).catch(() => { /* card stays for another decision */ })
+                            .finally(() => setRetryingFailed((all) => { const n = new Set(all); n.delete(f.jobId); return n; }));
+                        }}>{retryingFailed.has(f.jobId) || f.retryJobId ? "Retrying…" : "Retry in new chat"}</button>
                     )}
                     <button type="button" className="queued-item-save"
                       aria-label={`Restore failed queued message to composer: ${f.text.slice(0, 20)}`}
@@ -2015,6 +2029,11 @@ export function ChatPanel({
                         // explicit retry decision: back into the composer,
                         // the user chooses where/whether to resend
                         setInput((cur) => cur.trim() ? `${cur}\n\n${f.text}` : f.text);
+                        if (f.attachments?.length) {
+                          setAttachments((cur) => [...cur, ...f.attachments!
+                            .filter((path) => !cur.some((a) => a.path === path))
+                            .map((path) => ({ name: path.split(/[\\/]/).pop() || path, path }))]);
+                        }
                         touchDraft();
                         setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
                         void client.dismissFailedQueued(f.jobId).catch(() => {});

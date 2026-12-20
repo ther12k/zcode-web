@@ -76,3 +76,53 @@ test("SESSION_REPLACED failed card visible to viewer, restore fills composer (Do
   expect(dismissCalled).toBe(true);
   void BASE;
 });
+
+// Dot round5 P2: retry button disabled in flight (double-click = one
+// POST), attachments shown preserved, card retained after the accepted
+// retry terminally fails.
+test("failed card retry: disabled in flight, attachments preserved, retained on failure (Dot round5)", async ({ page }) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdirSync } = await import("node:fs");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const dbDir = join(root, ".e2e-home", "cli", "db");
+  mkdirSync(dbDir, { recursive: true });
+  const wsRoot = join(root, ".e2e-ws");
+  const sid = "sess_replaced_retry_0000000000000000000000";
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
+    CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
+    CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
+  db.exec(`DELETE FROM session WHERE id = '${sid}'`);
+  db.prepare("INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)").run(sid, "Retry probe", wsRoot, 1, Date.now());
+  db.close();
+  const failedJobId = "123e4567-e89b-12d3-a456-426614174001";
+  const retryJobId = "123e4567-e89b-12d3-a456-426614174002";
+  let retryPosts = 0; let retryFailed = false;
+  const card = (extra: object = {}) => ({ jobId: failedJobId, sessionId: sid, replacementSessionId: "sess_replacement_probe", code: "SESSION_REPLACED", text: "retry me with file", model: null, mode: "plan", reasoningLevel: null, attachments: ["/uploads/probe.png"], error: "not forwarded", createdAt: Date.now(), failedAt: Date.now(), ...extra });
+  await page.route(`**/api/sessions/${sid}/queue`, async (route) => {
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ sessionId: sid, activeJobId: null, queue: [], failedQueue: [retryFailed ? card({ retryStatus: "failed", retryError: "boom after accept" }) : card()] }) });
+  });
+  await page.route(`**/api/jobs/${failedJobId}/failed-queued/retry`, async (route) => {
+    retryPosts++;
+    await new Promise((r) => setTimeout(r, 1200));
+    await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ jobId: retryJobId, sessionId: "sess_replacement_probe", status: "running", queued: false, replayed: false }) });
+  });
+  await page.route(`**/api/jobs/${retryJobId}`, async (route) => {
+    retryFailed = true;
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ jobId: retryJobId, status: "failed", sessionId: "sess_replacement_probe", cwd: wsRoot, mode: "plan", createdAt: Date.now(), startedAt: Date.now(), finishedAt: Date.now(), exitCode: 1, error: "boom after accept", timedOut: false }) });
+  });
+  await page.goto("/");
+  await page.evaluate((t) => localStorage.setItem("zcode-web-token", t), TOKEN);
+  await page.goto("/w/" + encodeURIComponent(wsRoot) + "/s/" + sid);
+  const cardEl = page.locator(".failed-prompt-card", { hasText: "retry me with file" });
+  await expect(cardEl).toBeVisible({ timeout: 8000 });
+  await expect(cardEl).toContainText("1 attachment preserved");
+  const btn = cardEl.getByRole("button", { name: /Retry failed queued message in the new chat/ });
+  await btn.click();
+  await expect(btn).toBeDisabled();
+  await btn.click({ force: true }).catch(() => {});
+  await expect(cardEl).toContainText("retry failed: boom after accept", { timeout: 10000 });
+  await expect(cardEl).toBeVisible();
+  expect(retryPosts).toBe(1);
+  await page.screenshot({ path: "/tmp/zwui106-retry-retained.png" });
+});

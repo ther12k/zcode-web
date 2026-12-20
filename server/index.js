@@ -1733,6 +1733,39 @@ async function handleApi(req, res, url) {
     return sendJson(res, dismissed ? 200 : 404, dismissed ? { ok: true } : { error: "failed queued card not found" });
   }
 
+  // Dot round5 P2: idempotent retry of a failed card per failed-job
+  // identity (double-click / two viewers = one turn). Attachments are
+  // re-authorized against the uploads dir; a vanished file is an
+  // explicit reattach error, never a silent text-only retry. The card
+  // stays until the retry job terminally succeeds.
+  const failedRetryMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/failed-queued\/retry$/);
+  if (failedRetryMatch && req.method === "POST") {
+    let body = {};
+    try { body = JSON.parse(await readBody(req) || "{}"); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const card = jobs.findFailedCard(failedRetryMatch[1]);
+    if (!card) return sendJson(res, 404, { error: "failed queued card not found" });
+    const upDir = uploadsDir();
+    const missing = (card.attachments || []).filter((a) => !resolve(String(a)).startsWith(upDir + sep) || !existsSync(resolve(String(a))));
+    if (missing.length) {
+      return sendJson(res, 400, { error: "attachment no longer available — reattach the file(s) and resend", code: "ATTACHMENT_MISSING", rejected: missing });
+    }
+    const modelEntry = card.model ? listModels({ withKeys: true }).find((m) => m.ref === card.model) || null : null;
+    if (card.model && !modelEntry) return sendJson(res, 400, { error: `model "${card.model}" is not available on this host`, code: "BAD_MODEL" });
+    let cwd;
+    try { cwd = safeCwd(body.cwd || card.cwd); } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+    try {
+      const r = jobs.retryFailedQueued(failedRetryMatch[1], {
+        cwd, mode: card.mode, model: modelEntry?.ref || null,
+        reasoningLevel: card.reasoningLevel || undefined,
+        modelApiKey: modelEntry?.apiKey || null, modelBaseUrl: modelEntry?.baseURL || null,
+      });
+      return sendJson(res, r.replayed ? 200 : 202, {
+        jobId: r.job.id, sessionId: r.job.sessionId, status: r.job.status,
+        queued: !!r.queued, replayed: r.replayed, card: r.card,
+      });
+    } catch (e) { return sendJson(res, e.status || 500, { error: e.message, code: e.code }); }
+  }
+
 
   // ZWUI-105 (#63): per-project interactive shell. FAIL-CLOSED auth
   // (Dot round2 P1): a configured token is required for EVERY shell
