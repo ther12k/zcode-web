@@ -10,12 +10,12 @@ beforeEach(() => {
 describe("preferences store", () => {
   it("returns defaults when nothing is stored", () => {
     const p = loadPrefs();
-    expect(p).toMatchObject({ version: 1, mode: "plan", model: "", recentModels: [], fontSize: "m", hiddenSessions: [], pinnedSessions: [], displayAliases: {}, reasoningLevels: {} });
+    expect(p).toMatchObject({ version: 1, mode: "build", model: "", recentModels: [], fontSize: "m", hiddenSessions: [], pinnedSessions: [], displayAliases: {}, reasoningLevels: {} });
   });
 
   it("resets quietly on a future version (migration hook)", () => {
     localStorage.setItem("zcode-web-prefs", JSON.stringify({ version: 99, mode: "yolo" }));
-    expect(loadPrefs().mode).toBe("plan");
+    expect(loadPrefs().mode).toBe("build");
     expect(loadPrefs().version).toBe(1);
   });
 

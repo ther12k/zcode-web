@@ -7,7 +7,7 @@ import { createServer as createHttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, symlinkSync, unlinkSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, symlinkSync, unlinkSync, readFileSync, cpSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -267,6 +267,33 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
       body: JSON.stringify({ text: "hello reasoning", cwd: ws, mode: "plan", model: "prov/plain-1", reasoningLevel: "enabled" }),
     });
     assert.equal(ok.status, 202);
+  });
+
+  // Dot round1 P2: an unsupported mode is rejected, never silently coerced
+  // to Build; an omitted mode falls back to the safe plan mode.
+  it("rejects unsupported mode and defaults omitted mode to plan, never build", async () => {
+    const bad = await chat({ text: "hi", mode: "bogus-mode" });
+    assert.equal(bad.status, 400);
+    const err = await bad.json();
+    assert.equal(err.code, "BAD_MODE");
+    assert.ok(Array.isArray(err.modes) && err.modes.includes("plan"));
+
+    const absent = await fetch(`${BASE}/api/chat`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "hello no mode", cwd: join(ws, "proj") }),
+    });
+    assert.equal(absent.status, 202);
+    const body = await absent.json();
+    assert.equal(body.mode, "plan", "omitted mode must start in plan, not build");
+    // drain this job so later suites are not starved by maxJobs=3
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const j = await (await fetch(`${BASE}/api/jobs/${body.jobId}`, { headers: auth })).json();
+      if (["succeeded", "failed", "cancelled", "timeout"].includes(j.status)) break;
+      if (Date.now() > deadline) throw new Error("mode-default job did not settle");
+      await new Promise((r) => setTimeout(r, 100));
+    }
   });
 });
 
@@ -562,7 +589,7 @@ describe("SessionStore.transcript newest-parts window", async () => {
   it("returns the newest turns of a session past 2000 parts and excludes reasoning", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -616,7 +643,7 @@ describe("SessionStore.transcript hides CLI-internal messages", async () => {
   it("skips synthetic, model-only, hidden, and compaction-summary messages", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -668,7 +695,7 @@ describe("SessionStore.transcript timeline separators", async () => {
   it("emits model_change, compaction (deduped), fork and verification entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -738,7 +765,7 @@ describe("SessionStore turn durations + runActive", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function makeDb(dbPath) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -806,7 +833,7 @@ describe("SessionStore turn durations + runActive", async () => {
   it("workedMs treats a store without turn_usage (older CLI) as zero, never an error", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec("CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT)");
     db.close();
     const store = new SessionStore(dbPath);
@@ -816,7 +843,7 @@ describe("SessionStore turn durations + runActive", async () => {
   it("todos returns the checklist ordered by position and tolerates a missing table (ZWUI-078)", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE todo (session_id text not null, content text not null, status text not null, priority text not null, position integer not null, time_created integer not null, time_updated integer not null, primary key(session_id, position));
@@ -889,13 +916,13 @@ describe("SessionStore turn durations + runActive", async () => {
     insMsg.run("m4", "sess_ra", JSON.stringify({ role: "assistant", time: { created: now - 3000 } }), 3);
     assert.equal(store.runActive("sess_ra"), true);
     // stale uncompleted message (crashed run) → not busy
-    const db2 = new DatabaseSync(dbPath);
+    const db2 = new DatabaseSync(dbPath, { timeout: 10000 });
     db2.prepare("UPDATE message SET data = ? WHERE id = 'm4'")
       .run(JSON.stringify({ role: "assistant", time: { created: now - 12 * 3600_000 } }));
     db2.close();
     assert.equal(store.runActive("sess_ra"), false);
     // newest message is the user prompt (answer not started) → not busy
-    const db3 = new DatabaseSync(dbPath);
+    const db3 = new DatabaseSync(dbPath, { timeout: 10000 });
     db3.prepare("DELETE FROM message WHERE id = 'm4'").run();
     db3.close();
     assert.equal(store.runActive("sess_ra"), false);
@@ -929,7 +956,7 @@ describe("SessionStore.recent across roots", async () => {
   it("returns latest sessions across roots, newest first, bounded", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store2-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     `);
@@ -967,7 +994,7 @@ describe("ZPAR-001 & ZPAR-002: Canonical session directory & auth bootstrap", as
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
     const dbPath = join(dbDir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT, time_title_updated INTEGER,
         title_source TEXT NOT NULL DEFAULT 'first_input' CHECK(title_source IN ('default','first_input','generated','custom')));
@@ -1017,7 +1044,7 @@ describe("ZPAR-001 & ZPAR-002: Canonical session directory & auth bootstrap", as
       body: JSON.stringify({ title: "renamed properly" }),
     });
     assert.equal(rRenameOk.status, 200);
-    const dbCheck = new DatabaseSync(dbPath);
+    const dbCheck = new DatabaseSync(dbPath, { timeout: 10000 });
     const row = dbCheck.prepare("SELECT title, title_source FROM session WHERE id = 'sess_other'").get();
     dbCheck.close();
     assert.equal(row.title, "renamed properly");
@@ -1047,21 +1074,134 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     assert.equal(j2.code, "IDEMPOTENCY_CONFLICT");
   });
 
-  it("guards same-session concurrency with 409 SESSION_BUSY", async () => {
-    // Start a slow run on a dedicated session ID
+  it("ZWUI-101: send while busy queues server-side, visible + dispatched in order", async () => {
     const r1 = await chat({ text: "slowfirst run 1", sessionId: "sess_busy_test" });
     assert.equal(r1.status, 202);
-    const { jobId } = await r1.json();
-
-    // Concurrently try to start a second run on the same session
+    const j1 = await r1.json();
+    assert.equal(j1.queued, false);
     const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test" });
-    assert.equal(r2.status, 409);
+    assert.equal(r2.status, 202);
     const j2 = await r2.json();
-    assert.equal(j2.code, "SESSION_BUSY");
+    assert.equal(j2.queued, true);
+    assert.equal(j2.position, 1);
+    assert.equal(j2.status, "queued");
+    const rq = await fetch(`${BASE}/api/sessions/sess_busy_test/queue`, { headers: auth });
+    const jq = await rq.json();
+    assert.equal(jq.queue.length, 1);
+    assert.equal(jq.queue[0].jobId, j2.jobId);
+    assert.match(jq.queue[0].text, /run 2 while busy/);
+    const rs = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
+    assert.equal((await rs.json()).status, "queued");
+    const rBad = await chat({ text: "x", sessionId: "sess_busy_test", model: "nope/not-a-model" });
+    assert.equal(rBad.status, 400);
+    assert.equal((await rBad.json()).code, "BAD_MODEL");
+    await fetch(`${BASE}/api/jobs/${j1.jobId}/cancel`, { method: "POST", headers: auth });
+    let st = "";
+    for (let i = 0; i < 30; i++) {
+      const s2 = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
+      st = (await s2.json()).status;
+      if (st !== "queued") break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.notEqual(st, "queued", "queued send dispatched after active ended");
+    const rq2 = await fetch(`${BASE}/api/sessions/sess_busy_test/queue`, { headers: auth });
+    assert.equal((await rq2.json()).queue.length, 0);
+    await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
+  });
 
-    // Clean up active run
-    await fetch(`${BASE}/api/jobs/${jobId}/cancel`, { method: "POST", headers: auth });
-    await new Promise((res) => setTimeout(res, 200));
+  it("ZWUI-104: realtime channel replays with resume cursor, no dup; queued edit + queueCount", async () => {
+    const readRealtime = async (cursor, ms) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), ms);
+      const events = [];
+      try {
+        const r = await fetch(`${BASE}/api/realtime?lastEventId=${cursor}`, {
+          headers: { authorization: `Bearer ${TOKEN}` }, signal: ctrl.signal,
+        });
+        assert.equal(r.status, 200);
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n\n")) !== -1) {
+            const frame = buf.slice(0, nl); buf = buf.slice(nl + 2);
+            const line = frame.split("\n").find((l) => l.startsWith("data:"));
+            if (line) events.push(JSON.parse(line.slice(5)));
+          }
+        }
+      } catch { /* abort closes the window */ } finally { clearTimeout(timer); }
+      return events;
+    };
+    // unauthenticated realtime is refused
+    const r401 = await fetch(`${BASE}/api/realtime`);
+    assert.equal(r401.status, 401);
+    await r401.text();
+
+    // earlier tests may still hold job slots briefly — retry through 429
+    const chatRetry = async (body) => {
+      for (let i = 0; i < 50; i++) {
+        const r = await chat(body);
+        if (r.status !== 429) return r;
+        await r.text();
+        await new Promise((res) => setTimeout(res, 200));
+      }
+      throw new Error("chat stayed 429");
+    };
+    const r1 = await chatRetry({ text: "slowfirst realtime run", sessionId: "sess_realtime_test" });
+    const j1 = await r1.json();
+    const r2 = await chatRetry({ text: "realtime queued one", sessionId: "sess_realtime_test" });
+    const j2 = await r2.json();
+    assert.equal(j2.queued, true);
+
+    // queue panel edit
+    const rEdit = await fetch(`${BASE}/api/jobs/${j2.jobId}/queued`, {
+      method: "PATCH", headers: auth, body: JSON.stringify({ text: "realtime queued EDITED" }),
+    });
+    assert.equal(rEdit.status, 200);
+    assert.match((await rEdit.json()).queue[0].text, /EDITED/);
+    // editing a non-queued job is a 404, not a silent rewrite
+    const rEditBad = await fetch(`${BASE}/api/jobs/${j1.jobId}/queued`, {
+      method: "PATCH", headers: auth, body: JSON.stringify({ text: "nope" }),
+    });
+    assert.equal(rEditBad.status, 404);
+    await rEditBad.text();
+
+    const first = (await readRealtime(0, 900)).filter((e) => typeof e.seq === "number");
+    assert.ok(first.length > 0, "realtime events replayed");
+    const seqs = first.map((e) => e.seq);
+    assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), "monotonic seq");
+    assert.equal(new Set(seqs).size, seqs.length, "no duplicate seq");
+    assert.ok(first.some((e) => e.type === "job.queued" && e.sessionId === "sess_realtime_test"));
+    assert.ok(first.some((e) => e.type === "queue.changed" && e.sessionId === "sess_realtime_test"));
+    const mid = seqs[Math.floor(seqs.length / 2)];
+    const resumed = (await readRealtime(mid, 700)).filter((e) => typeof e.seq === "number");
+    assert.ok(resumed.every((e) => e.seq > mid), "resume excludes already-seen events");
+
+    // ticket path (EventSource cannot set headers): single-use
+    const rTicket = await fetch(`${BASE}/api/realtime-ticket`, { method: "POST", headers: auth, body: "{}" });
+    const { ticket } = await rTicket.json();
+    assert.ok(ticket);
+    const ctrl = new AbortController();
+    const rSse = await fetch(`${BASE}/api/realtime?ticket=${ticket}`, { signal: ctrl.signal });
+    assert.equal(rSse.status, 200);
+    ctrl.abort();
+    await rSse.text().catch(() => "");
+    // replayed ticket gets the explicit ticket-expired marker
+    const rReplay = await fetch(`${BASE}/api/realtime?ticket=${ticket}`);
+    assert.match(await rReplay.text(), /ticket-expired/);
+
+    await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
+    await fetch(`${BASE}/api/jobs/${j1.jobId}/cancel`, { method: "POST", headers: auth });
+    // settle before the next test claims a job slot (maxJobs is small)
+    for (let i = 0; i < 50; i++) {
+      const st = await (await fetch(`${BASE}/api/jobs/${j1.jobId}`, { headers: auth })).json();
+      if (["succeeded", "failed", "cancelled", "timeout"].includes(st.status)) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
   });
 
   it("job cancellation transitions to stopping then process close finalizes cancelled and done event", async () => {
@@ -1149,7 +1289,7 @@ describe("directory scope + analytics integrity", async () => {
   const dbPath = join(dir, "db.sqlite");
   const now = Date.now();
   {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1570,6 +1710,152 @@ describe("ZWUI-072d preview snapshots", () => {
   });
 });
 
+// ---- ZWUI-088: the UI surface on the wire is REPORTED, never substituted
+// silently. The default mode with no web/dist used to fall back to the legacy
+// page with no log line and no health field. Each case boots a RELOCATED copy
+// of server/ + public/ so web/dist is exactly what the case says — the result
+// does not depend on whether this checkout (or CI) has a built frontend. ----
+describe("ZWUI-088 served-UI status (web/dist fallback)", () => {
+  const uiAuth = { authorization: `Bearer ${TOKEN}` };
+  const booted = [];
+
+  // relocate the server under a fresh root and boot it; the child's complete
+  // stdout + stderr is captured for the boot-log assertions
+  async function bootRelocated(port, env = {}) {
+    const root = mkdtempSync(join(tmpdir(), "zc-ui-"));
+    cpSync(join(SERVER_ROOT, "server"), join(root, "server"), { recursive: true });
+    cpSync(join(SERVER_ROOT, "public"), join(root, "public"), { recursive: true });
+    mkdirSync(join(root, "home"), { recursive: true });
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(root, "server", "index.js")], {
+      env: {
+        ...process.env,
+        // the default is STATED, not inherited: a ZCODE_UI=legacy in the
+        // parent environment would turn the "missing build" cases into
+        // deliberate rollbacks (no warning) and test something else entirely
+        ZCODE_UI: "modern",
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: TOKEN,
+        ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "scripts", "fake-cli.mjs"),
+        ZCODE_WORKSPACE_ROOT: root,
+        ZCODE_HOME: join(root, "home"),
+        ...env,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let log = "";
+    proc.stdout.on("data", (c) => { log += c; });
+    proc.stderr.on("data", (c) => { log += c; });
+    const base = `http://127.0.0.1:${port}`;
+    booted.push({ proc, root });
+    await waitForVerifiedServer(proc, base, nonce, 10_000, "bootRelocated");
+    return { base, root, log: () => log };
+  }
+
+  // the boot summary ends with the `auth` line; judging the lines before it
+  // only once it has arrived makes both the positive and the "no warning"
+  // assertions meaningful
+  async function bootLog(ui) {
+    for (let i = 0; i < 80 && !ui.log().includes("auth      :"); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return ui.log();
+  }
+
+  after(async () => {
+    for (const { proc } of booted) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGTERM");
+        await new Promise((res) => proc.once("exit", res));
+      }
+    }
+    for (const { root } of booted) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("a missing web/dist is reported: boot warning, /api/health, and the legacy page on the wire", async () => {
+    const ui = await bootRelocated(PORT + 11);
+    // the wire: the root is answered by the LEGACY page, not the SPA shell
+    const page = await fetch(`${ui.base}/`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.ok(html.includes('<div id="app">'), "the rollback surface is what is served");
+    assert.ok(!html.includes('<div id="root">'), "not the modern shell");
+    // …and the legacy surface has no SPA fallback, so modern deep links (a
+    // bookmark, a reload on /w/<project>/s/<session>) are a bare 404 for as
+    // long as the fallback is in effect — recorded as a consequence of the
+    // substitution, not as desired behavior
+    assert.equal((await fetch(`${ui.base}/w/demo`)).status, 404);
+    // the boot summary says so
+    const log = await bootLog(ui);
+    assert.match(log, /ui        : legacy/, "the boot summary names the served surface");
+    assert.match(log, /WARNING   : [^\n]*web\/dist[^\n]*legacy/i, "…with a warning that names the cause");
+    // and so does health — without turning `ok` into an outage
+    const r = await fetch(`${ui.base}/api/health`, { headers: uiAuth });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.ok, true, "a missing UI build is degraded, not down");
+    assert.equal(j.ui.requested, "modern");
+    assert.equal(j.ui.serving, "legacy");
+    assert.equal(j.ui.buildPresent, false);
+    assert.match(j.ui.warning, /web\/dist/, "the warning names what is missing");
+    assert.match(j.ui.warning, /npm --prefix web run build/, "…and how to fix it");
+    // the new field sits with the rest of health: behind the bearer token
+    assert.equal((await fetch(`${ui.base}/api/health`)).status, 401);
+  });
+
+  it("a build that appears later is served on the next request, and health follows the wire", async () => {
+    const ui = await bootRelocated(PORT + 12);
+    const health = async () => (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.equal((await health()).ui.serving, "legacy", "starts on the reported fallback");
+
+    const dist = join(ui.root, "web", "dist");
+    mkdirSync(join(dist, "assets"), { recursive: true });
+    writeFileSync(join(dist, "index.html"), '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/app-abc123.js"></script></body></html>');
+    writeFileSync(join(dist, "assets", "app-abc123.js"), "export const built = true;\n");
+
+    // no restart: the next deep link is the modern shell
+    const shell = await (await fetch(`${ui.base}/w/demo`)).text();
+    assert.ok(shell.includes('<div id="root">'), "the build is picked up without a restart");
+    assert.equal((await health()).ui.serving, "modern", "health reports what the wire now serves");
+    assert.equal((await health()).ui.buildPresent, true);
+    assert.equal((await health()).ui.warning, null);
+    // the modern static contract that the fallback used to hide from view
+    const asset = await fetch(`${ui.base}/assets/app-abc123.js`);
+    assert.equal(asset.status, 200);
+    assert.equal(asset.headers.get("content-type"), "text/javascript; charset=utf-8");
+    assert.equal(asset.headers.get("cache-control"), "public, max-age=31536000, immutable", "hashed assets are immutable");
+    assert.equal((await fetch(`${ui.base}/assets/missing.js`)).status, 404, "an absent hashed asset is a real 404, never the SPA shell");
+
+    // …and the reverse: a build that goes away returns to the REPORTED fallback
+    rmSync(dist, { recursive: true, force: true });
+    const back = await health();
+    assert.equal(back.ui.serving, "legacy");
+    assert.equal(back.ui.buildPresent, false);
+    assert.match(back.ui.warning, /web\/dist/);
+  });
+
+  it("ZCODE_UI=legacy is an explicit rollback: the legacy page, and no warning", async () => {
+    const ui = await bootRelocated(PORT + 13, { ZCODE_UI: "legacy" });
+    const j = await (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.deepEqual(j.ui, { requested: "legacy", serving: "legacy", buildPresent: false, warning: null });
+    const log = await bootLog(ui);
+    assert.match(log, /ui        : legacy/, "still named in the boot summary");
+    assert.doesNotMatch(log, /WARNING/, "a deliberate rollback is not a fault");
+    assert.ok((await (await fetch(`${ui.base}/`)).text()).includes('<div id="app">'));
+  });
+
+  it("an unrecognized ZCODE_UI value is reported instead of silently serving the legacy page", async () => {
+    const ui = await bootRelocated(PORT + 14, { ZCODE_UI: "modren" }); // the typo
+    const j = await (await fetch(`${ui.base}/api/health`, { headers: uiAuth })).json();
+    assert.equal(j.ui.requested, "modren", "the operator sees what was actually set");
+    assert.equal(j.ui.serving, "legacy");
+    assert.match(j.ui.warning, /ZCODE_UI/, "the warning points at the variable");
+    assert.match(await bootLog(ui), /WARNING   : [^\n]*ZCODE_UI/);
+  });
+});
+
 // ---- ZWUI-059: content search indexes real text and never throws on the
 // SQLite bind path; a missing source DB is an empty index, not a crash ----
 describe("ZWUI-059 ContentSearchIndex", async () => {
@@ -1577,7 +1863,7 @@ describe("ZWUI-059 ContentSearchIndex", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function makeSourceDb(dbPath, dir) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1646,7 +1932,7 @@ describe("SessionStore.transcript visible-message pagination", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function buildBigStore(dbPath) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1884,7 +2170,7 @@ describe("review follow-ups", () => {
     mkdirSync(proj, { recursive: true });
     mkdirSync(join(home2, "cli", "db"), { recursive: true });
     const sid = "sess_resume_verdict_000000000000000000000";
-    const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"));
+    const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -2066,7 +2352,7 @@ describe("session compact (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -2118,7 +2404,7 @@ describe("session fork route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     `);
@@ -2166,7 +2452,7 @@ describe("workflow artifacts routes (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run(job.sessionId, "wf test", ws, Date.now(), Date.now());
@@ -2198,7 +2484,7 @@ describe("permission resolve route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run("sess_perm_route_probe", "perm route test", ws, Date.now(), Date.now());
@@ -2239,7 +2525,7 @@ describe("user input resolve route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run("sess_uinput_route_probe", "uinput route test", ws, Date.now(), Date.now());
@@ -2260,5 +2546,445 @@ describe("user input resolve route (prompt engine)", () => {
       method: "POST", headers: auth, body: JSON.stringify({ action: "cancel" }),
     });
     assert.equal(unknown.status, 404);
+  });
+});
+
+// ZWUI-105 (#63): per-project interactive shell (PTY), distinct from the
+// read-only agent terminal. Auth, cwd confinement, env scrub, replay,
+// isolation between projects, resize/kill/restart, audit without input.
+describe("ZWUI-105 project shell", () => {
+  const shellApi = (path, init = {}) => fetch(`${BASE}${path}`, { ...init, headers: { ...auth, ...(init.headers || {}) } });
+  async function collectShell(id, ms = 5000, needle = "") {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    let text = "";
+    try {
+      const r = await fetch(`${BASE}/api/shells/${id}/stream`, { headers: { authorization: `Bearer ${TOKEN}` }, signal: ctrl.signal });
+      assert.equal(r.status, 200);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const line = frame.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(5));
+          if (ev.kind === "output") text += Buffer.from(ev.data, "base64").toString("utf8");
+          if (needle && text.includes(needle)) { ctrl.abort(); return text; }
+        }
+      }
+    } catch { /* abort = deadline or needle reached */ } finally { clearTimeout(timer); }
+    return text;
+  }
+
+  it("PTY shell: pwd/ls in project, env scrubbed, replay, isolation, resize, restart, kill, audit", async () => {
+    const proj = join(ws, "proj");
+    const other = join(ws, "other-proj");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(proj, "shell-marker.txt"), "x");
+
+    // unauthenticated + cwd escape are refused before any spawn
+    assert.equal((await fetch(`${BASE}/api/shells`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd: proj }) })).status, 401);
+    const escape = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: "/etc" }) });
+    assert.equal(escape.status, 400);
+
+    const created = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: proj, cols: 100, rows: 30 }) });
+    assert.equal(created.status, 201);
+    const shell = (await created.json()).shell;
+    assert.equal(shell.cwd, proj);
+    assert.equal(shell.status, "running");
+    assert.ok(shell.pid > 0);
+
+    const send = (data) => shellApi(`/api/shells/${shell.id}/input`, { method: "POST", body: JSON.stringify({ data }) });
+    assert.equal((await send("pwd; ls; echo TOKEN=[$ZCODE_WEB_TOKEN]; tty\n")).status, 200);
+    const out = await collectShell(shell.id, 6000, "/dev/pts/");
+    assert.ok(out.includes(proj), `pwd output missing project path: ${JSON.stringify(out.slice(-400))}`);
+    assert.ok(out.includes("shell-marker.txt"), "ls output missing marker file");
+    assert.ok(out.includes("TOKEN=[]"), "web token leaked into shell env");
+    assert.ok(!out.includes(TOKEN), "token value present in shell output");
+
+    // replay after the fact (refresh persistence): a fresh stream replays
+    // the scrollback buffer without re-running anything
+    const replay = await collectShell(shell.id, 3000, "shell-marker.txt");
+    assert.ok(replay.includes("shell-marker.txt"));
+
+    // resize is accepted and reflected
+    const rz = await shellApi(`/api/shells/${shell.id}/resize`, { method: "POST", body: JSON.stringify({ cols: 120, rows: 40 }) });
+    assert.equal(rz.status, 200);
+    assert.equal((await rz.json()).shell.cols, 120);
+
+    // isolation: the other project lists no shells until one is made there,
+    // and its shell starts in its own cwd
+    const listOther0 = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(other)}`)).json();
+    assert.equal(listOther0.shells.length, 0);
+    const created2 = await shellApi("/api/shells", { method: "POST", body: JSON.stringify({ cwd: other }) });
+    const shell2 = (await created2.json()).shell;
+    await shellApi(`/api/shells/${shell2.id}/input`, { method: "POST", body: JSON.stringify({ data: "pwd\n" }) });
+    const out2 = await collectShell(shell2.id, 6000, other);
+    assert.ok(out2.includes(other));
+    const listProj = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(proj)}`)).json();
+    assert.deepEqual(listProj.shells.map((s) => s.id), [shell.id]);
+
+    // restart: same id/cwd, new pid, still usable
+    const restarted = await shellApi(`/api/shells/${shell.id}/restart`, { method: "POST", body: "{}" });
+    assert.equal(restarted.status, 200);
+    const shellR = (await restarted.json()).shell;
+    assert.equal(shellR.id, shell.id);
+    assert.notEqual(shellR.pid, shell.pid);
+    await shellApi(`/api/shells/${shell.id}/input`, { method: "POST", body: JSON.stringify({ data: "echo after-restart-$((6*7))\n" }) });
+    assert.ok((await collectShell(shell.id, 6000, "after-restart-42")).includes("after-restart-42"));
+
+    // kill both; list empties; audit log has start/stop, never input text
+    assert.equal((await shellApi(`/api/shells/${shell.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await shellApi(`/api/shells/${shell2.id}`, { method: "DELETE" })).status, 200);
+    const listAfter = await (await shellApi(`/api/shells?cwd=${encodeURIComponent(proj)}`)).json();
+    assert.equal(listAfter.shells.length, 0);
+    const audit = readFileSync(join(home, "web", "shell-audit.log"), "utf8");
+    assert.ok(audit.includes('"event":"start"') && audit.includes('"event":"stop"'));
+    assert.ok(!audit.includes("after-restart"), "audit must never record shell input");
+  });
+});
+
+// Dot round2: shell fail-closed without a token (P1) + spawn-error
+// finalization exactly once with capacity recovery (P2).
+describe("Dot round2 shell hardening", () => {
+  it("no token configured: every shell op/stream is refused, no shell created", async () => {
+    const home2 = mkdtempSync(join(tmpdir(), "zc-notoken-"));
+    const ws2 = mkdtempSync(join(tmpdir(), "zc-notoken-ws-"));
+    mkdirSync(join(ws2, "proj"), { recursive: true });
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(SERVER_ROOT, "server", "index.js")], {
+      env: {
+        ...process.env,
+        PORT: String(PORT + 21),
+        HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: "",
+        ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "scripts", "fake-cli.mjs"),
+        ZCODE_WORKSPACE_ROOT: ws2,
+        ZCODE_HOME: home2,
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const base = `http://127.0.0.1:${PORT + 21}`;
+    try {
+      // health is open in no-token mode; wait for OUR instance nonce
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        try {
+          const r = await fetch(`${base}/api/health`);
+          if (r.ok && (await r.json()).instance === nonce) break;
+        } catch { /* not up yet */ }
+        if (Date.now() > deadline) throw new Error("no-token server did not start");
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const proj = join(ws2, "proj");
+      const json = { "content-type": "application/json" };
+      const attempts = [
+        fetch(`${base}/api/shells?cwd=${encodeURIComponent(proj)}`),
+        fetch(`${base}/api/shells`, { method: "POST", headers: json, body: JSON.stringify({ cwd: proj }) }),
+        fetch(`${base}/api/shell-ticket`, { method: "POST", headers: json, body: JSON.stringify({ shellId: "12345678-1234-1234-1234-123456789abc" }) }),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc/stream`),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc/input`, { method: "POST", headers: json, body: JSON.stringify({ data: "id\n" }) }),
+        fetch(`${base}/api/shells/12345678-1234-1234-1234-123456789abc`, { method: "DELETE" }),
+      ];
+      for (const r of await Promise.all(attempts)) {
+        assert.equal(r.status, 401, "shell route must fail closed without a token");
+        assert.equal((await r.json()).code, "SHELL_AUTH_REQUIRED");
+      }
+      // capability advertises the shell as unavailable, and no shell was
+      // ever created (no audit log written)
+      const cfg = await (await fetch(`${base}/api/config`)).json();
+      assert.equal(cfg.shell.available, false);
+      assert.equal(cfg.shell.authRequired, true);
+      assert.equal(existsSync(join(home2, "web", "shell-audit.log")), false, "no shell created in no-token mode");
+    } finally {
+      proc.kill("SIGTERM");
+      await new Promise((r) => proc.once("exit", r));
+      rmSync(home2, { recursive: true, force: true });
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  });
+
+  it("spawn error finalizes exactly once: status exited, capacity recovered", async () => {
+    const { ShellManager } = await import("../server/shell.js");
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const procs = [];
+    const spawnImpl = () => {
+      const proc = new EventEmitter();
+      proc.pid = undefined; // spawn failure: no pid
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.stdio = [proc.stdin, proc.stdout, proc.stderr, new PassThrough()];
+      procs.push(proc);
+      return proc;
+    };
+    const mgr = new ShellManager({ auditDir: null, spawnImpl });
+    try {
+      const view = mgr.create(tmpdir(), {});
+      assert.equal(view.status, "running");
+      const shell = mgr.get(view.id);
+      const exits = [];
+      shell.subscribers.add((ev) => { if (ev.kind === "exit") exits.push(ev); });
+      // error WITHOUT exit (the Dot case), then a late exit: exactly once
+      procs[0].emit("error", new Error("spawn python3 ENOENT"));
+      assert.equal(shell.status, "exited");
+      assert.match(shell.exitReason, /spawn failed/);
+      assert.equal(shell.pid, null);
+      procs[0].emit("exit", 1, null);
+      assert.equal(exits.length, 1, "exit published exactly once");
+      // capacity recovered: exited shells do not count as running
+      const running = mgr.list(tmpdir()).filter((s) => s.status === "running");
+      assert.equal(running.length, 0);
+      const view2 = mgr.create(tmpdir(), {});
+      assert.equal(view2.status, "running", "a new shell can start after spawn failure");
+      mgr.kill(view2.id);
+    } finally {
+      clearInterval(mgr.reaper);
+    }
+  });
+});
+
+// Dot round3: consent-bound idempotency over HTTP + shell old-generation
+// callbacks filtered after restart.
+describe("Dot round3 consent idempotency + shell generation", () => {
+  it("same key + changed confirmNewSession = 409; new key retry starts", async () => {
+    const key = `consent-${randomUUID()}`;
+    const r1 = await chat({ text: "consent idem send", confirmNewSession: false }, { "x-request-id": key });
+    assert.equal(r1.status, 202);
+    const j1 = await r1.json();
+    const rConflict = await chat({ text: "consent idem send", confirmNewSession: true }, { "x-request-id": key });
+    assert.equal(rConflict.status, 409, "changed consent must not replay the unconfirmed job");
+    assert.equal((await rConflict.json()).code, "IDEMPOTENCY_CONFLICT");
+    const rReplay = await chat({ text: "consent idem send" }, { "x-request-id": key });
+    assert.equal(rReplay.status, 200);
+    const jReplay = await rReplay.json();
+    assert.equal(jReplay.replayed, true);
+    assert.equal(jReplay.jobId, j1.jobId);
+    const rRetry = await chat(
+      { text: "consent idem send", confirmNewSession: true },
+      { "x-request-id": `${key}-retry` },
+    );
+    assert.equal(rRetry.status, 202);
+    const jRetry = await rRetry.json();
+    assert.notEqual(jRetry.jobId, j1.jobId);
+    await collectSse(j1.jobId);
+    await collectSse(jRetry.jobId);
+  });
+
+  it("shell: late output/error from old generation dropped after restart", async () => {
+    const { ShellManager } = await import("../server/shell.js");
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const procs = [];
+    const spawnImpl = () => {
+      const proc = new EventEmitter();
+      proc.pid = 1000 + procs.length;
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.stdio = [proc.stdin, proc.stdout, proc.stderr, new PassThrough()];
+      proc.kill = () => {};
+      procs.push(proc);
+      return proc;
+    };
+    const mgr = new ShellManager({ auditDir: null, spawnImpl });
+    try {
+      const view = mgr.create(tmpdir(), {});
+      const shell = mgr.get(view.id);
+      procs[0].stdout.write("old-gen-output\n");
+      await new Promise((r) => setTimeout(r, 30));
+      mgr.restart(view.id);
+      assert.equal(procs.length, 2);
+      procs[1].stdout.write("new-gen-output\n");
+      await new Promise((r) => setTimeout(r, 30));
+      // late callbacks from the OLD helper, after restart cleared scrollback
+      procs[0].stdout.write("LATE-OLD-STDOUT\n");
+      procs[0].stderr.write("LATE-OLD-STDERR\n");
+      procs[0].emit("error", new Error("late old helper error"));
+      await new Promise((r) => setTimeout(r, 30));
+      const replay = mgr.replay(shell, 0)
+        .map((c) => Buffer.from(c.data, "base64").toString())
+        .join("");
+      assert.ok(replay.includes("new-gen-output"), "new generation output retained");
+      assert.ok(!replay.includes("LATE-OLD"), "old generation output filtered");
+      assert.ok(!replay.includes("old-gen-output"), "restart cleared scrollback");
+      assert.equal(shell.status, "running", "late old error must not finalize new shell");
+      assert.equal(shell.exitReason, null);
+      mgr.kill(view.id);
+    } finally {
+      clearInterval(mgr.reaper);
+    }
+  });
+});
+
+// Dot round8 P2 handler negative: stored replacement directory outside
+// allowed roots, body.cwd omitted — retry must reject pre-dispatch
+// (409 TARGET_CONTEXT_UNAVAILABLE), card retained with rejection
+// recorded, and NO job created (safeCwd must not remap /etc into the
+// workspace). Real HTTP handler against an agent-engine server whose
+// fake agent-server replaces the missing session.
+describe("Dot round8 stored retry directory handler", () => {
+  it("outside-roots stored directory + omitted body.cwd = 409, card retained, no job", async () => {
+    const ws2 = mkdtempSync(join(tmpdir(), "zc-r8-ws-"));
+    mkdirSync(join(ws2, "proj"), { recursive: true });
+    const home2 = mkdtempSync(join(tmpdir(), "zc-r8-home-"));
+    mkdirSync(join(home2, "provider"), { recursive: true });
+    mkdirSync(join(home2, "cli", "db"), { recursive: true });
+    writeFileSync(join(home2, "provider", "zcode-builtin.json"), "{}");
+    const scen = join(home2, "scenario");
+    writeFileSync(scen, "hold");
+    const port = PORT + 22;
+    const base = `http://127.0.0.1:${port}`;
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(SERVER_ROOT, "server", "index.js")], {
+      env: {
+        ...process.env, PORT: String(port), HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: TOKEN, ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "tests", "fixtures", "fake-agent-server.mjs"),
+        ZCODE_CLI_NODE: process.execPath, ZCODE_BRIDGE_ENGINE: "agent",
+        ZCODE_WORKSPACE_ROOT: ws2, ZCODE_HOME: home2,
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(home2, "provider", "zcode-builtin.json"),
+        FAKE_SCENARIO_FILE: scen, ZCODE_JOB_TIMEOUT_MS: "20000",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stderr.on("data", (c) => process.stderr.write(c));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      await waitForVerifiedServer(proc, base, nonce);
+      const postChat = async (body) => {
+        const r = await fetch(`${base}/api/chat`, {
+          method: "POST", headers: auth,
+          body: JSON.stringify({ cwd: join(ws2, "proj"), mode: "plan", ...body }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      };
+      // consented send replaces the missing session; the queued send
+      // behind it settles as a SESSION_REPLACED failed card
+      let card = null;
+      let old = null;
+      for (let attempt = 0; attempt < 10 && !card; attempt++) {
+        old = `sess_old_r8_${attempt}`;
+        const j1 = await postChat({ text: "first", sessionId: old, confirmNewSession: true });
+        assert.equal(j1.status, 202);
+        const j2 = await postChat({ text: "queued prompt", sessionId: old });
+        assert.equal(j2.status, 202);
+        for (let i = 0; i < 40 && !card; i++) {
+          const q = await (await fetch(`${base}/api/sessions/${old}/queue`, { headers: auth })).json().catch(() => null);
+          if (q?.failedQueue?.length) card = q.failedQueue[0];
+          else await sleep(100);
+        }
+      }
+      assert.ok(card, "failed card created by replacement settle");
+      assert.ok(card.replacementSessionId, "card carries replacement session");
+      // stored replacement directory points OUTSIDE allowed roots
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 10000 });
+      db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
+      db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
+        .run(card.replacementSessionId, "repl", "/etc", 1, Date.now());
+      db.close();
+      // retry with body.cwd OMITTED: no remapping, no dispatch
+      const r = await fetch(`${base}/api/jobs/${card.jobId}/failed-queued/retry`, {
+        method: "POST", headers: auth, body: JSON.stringify({}),
+      });
+      assert.equal(r.status, 409, "outside-roots stored directory rejects pre-dispatch");
+      const rb = await r.json();
+      assert.equal(rb.code, "TARGET_CONTEXT_UNAVAILABLE");
+      assert.equal(rb.jobId, undefined, "no job created");
+      assert.equal(rb.card.retryStatus, "rejected", "rejection recorded on card");
+      assert.equal(rb.card.retryJobId, null, "no retry job identity");
+      const q = await (await fetch(`${base}/api/sessions/${old}/queue`, { headers: auth })).json();
+      assert.equal(q.failedQueue.length, 1, "card retained for viewer");
+      assert.equal(q.failedQueue[0].jobId, card.jobId);
+      assert.equal(q.queue.length, 0, "nothing queued/dispatched");
+    } finally {
+      proc.kill("SIGTERM");
+      await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(3000).then(() => proc.kill("SIGKILL"))]);
+      rmSync(home2, { recursive: true, force: true });
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  });
+});
+
+// Dot round9 P2: a held SQLite write lock must not freeze the event loop.
+// Main-thread opens use a tight busy bound (fail fast DB_BUSY -> 503), so
+// health/status/cancel stay responsive, and a realtime seed that fails
+// under the lock recovers by publishing the first live update.
+describe("Dot round9 held DB lock responsiveness", () => {
+  it("status/cancel/health answer during held lock; seed failure recovers with live update", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbDir = join(home, "cli", "db");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, "db.sqlite");
+    const seed = new DatabaseSync(dbPath, { timeout: 10000 });
+    seed.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
+      CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
+      CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
+    seed.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
+      .run("sess_lock_r9", "before lock", ws, Date.now(), Date.now());
+    seed.close();
+
+    const started = await chat({ text: "slowfirst lock responsiveness" });
+    const { jobId } = await started.json();
+    assert.ok(jobId);
+
+    const locker = new DatabaseSync(dbPath, { timeout: 10000 });
+    locker.exec("BEGIN EXCLUSIVE");
+    locker.prepare("UPDATE session SET title = 'during lock', time_updated = ? WHERE id = 'sess_lock_r9'").run(Date.now() + 1000);
+    const timed = async (fn) => { const t0 = Date.now(); const r = await fn(); return { r, ms: Date.now() - t0 }; };
+    let reader;
+    try {
+      const list = await timed(() => fetch(`${BASE}/api/sessions?cwd=${encodeURIComponent(ws)}`, { headers: auth }));
+      assert.ok(list.ms < 1500, `sessions list blocked ${list.ms}ms under held lock`);
+      assert.equal(list.r.status, 503);
+      assert.equal((await list.r.json()).code, "DB_BUSY");
+
+      const health = await timed(() => fetch(`${BASE}/api/health`, { headers: auth }));
+      assert.ok(health.ms < 1000, `health blocked ${health.ms}ms`);
+      assert.equal(health.r.status, 200);
+
+      const status = await timed(() => fetch(`${BASE}/api/jobs/${jobId}`, { headers: auth }));
+      assert.ok(status.ms < 1000, `job status blocked ${status.ms}ms`);
+      assert.equal(status.r.status, 200);
+
+      // subscribe while locked: seed fails fast, async retry keeps trying
+      const rt = await fetch(`${BASE}/api/realtime`, { headers: auth });
+      assert.equal(rt.status, 200);
+      reader = rt.body.getReader();
+
+      const cancel = await timed(() => fetch(`${BASE}/api/jobs/${jobId}/cancel`, { method: "POST", headers: auth }));
+      assert.ok(cancel.ms < 1000, `cancel blocked ${cancel.ms}ms`);
+      assert.ok(cancel.r.status < 300, `cancel status ${cancel.r.status}`);
+    } finally {
+      locker.exec("COMMIT");
+      locker.close();
+    }
+    // recovery: first live update after the failed seed is published
+    const dec = new TextDecoder();
+    let buf = "";
+    const deadline = Date.now() + 8000;
+    let recovered = false;
+    while (Date.now() < deadline && !recovered) {
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise((res) => setTimeout(() => res({ done: true }), deadline - Date.now())),
+      ]);
+      if (done && !value) break;
+      buf += dec.decode(value || new Uint8Array(), { stream: true });
+      if (buf.includes('"session.updated"') && buf.includes("sess_lock_r9")) recovered = true;
+    }
+    await reader.cancel().catch(() => {});
+    assert.ok(recovered, "session.updated published after seed recovery");
+    const list2 = await fetch(`${BASE}/api/sessions?cwd=${encodeURIComponent(ws)}`, { headers: auth });
+    assert.equal(list2.status, 200, "sessions list recovers after lock release");
   });
 });

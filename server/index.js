@@ -6,17 +6,18 @@ import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { JobManager, cliStatus, cliRuntimeStatus, config, uploadsDir } from "./zcode.js";
+import { JobManager, cliStatus, cliRuntimeStatus, config, uploadsDir, retryTargetDirectory } from "./zcode.js";
 import { readSettings, writeSettings, regenerateAgentProviderConfig } from "./settings.mjs";
 import { resolveBuiltinProviderPath } from "./agent-host.mjs";
 import { ContentSearchIndex, renameSession } from "./sessions.js";
 import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
+import { ShellManager, shellCapability } from "./shell.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -39,6 +40,8 @@ const ALLOWED_ROOTS = [
 ];
 
 const jobs = new JobManager();
+// ZWUI-105: per-project interactive shells (user PTY, not agent evidence)
+const shells = new ShellManager({ auditDir: join(config.zcodeHome, "web") });
 const store = new SessionStore(cliStatus().dbPath);
 // prompt attachments per message — enforced here and advertised to the
 // composer so over-limit files are rejected at pick time, not at send
@@ -184,6 +187,21 @@ function isAuthorized(req) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// ZWUI-105 / Dot round2 P1: the project shell is a full user shell, so it
+// is FAIL-CLOSED — unlike the rest of the API it never inherits the
+// "no token configured = authorized" local-dev posture. Without a
+// configured ZCODE_WEB_TOKEN there is no shell at all (the server bind
+// defaults to a network-facing address, so an unconfigured install must
+// not expose host authority); with one, every shell operation and stream
+// requires it (stream tickets are only issued to authorized callers).
+function shellAuthOk(req) {
+  return Boolean(TOKEN) && isAuthorized(req);
+}
+function shellCapabilityView() {
+  const cap = shellCapability();
+  return { ...cap, available: cap.available && Boolean(TOKEN), authRequired: true };
+}
+
 // Resolve and validate a project directory: must be an absolute path inside
 // one of the allowed roots, or a relative name resolved under the primary
 // workspace root. ZWUI-060: the containment verdict uses the REAL path, so a
@@ -205,6 +223,24 @@ function safeCwd(input) {
     return rel;
   }
   throw Object.assign(new Error("cwd must be inside an allowed root: " + ALLOWED_ROOTS.join(", ")), { status: 400 });
+}
+
+
+// ZWUI-105: shell cwd is stricter than chat cwd — an absolute, existing
+// directory inside an allowed root (realpath-checked). The chat safeCwd
+// relative-name fallback must never reinterpret "/etc" as a project name
+// for a real shell.
+function safeShellCwd(input) {
+  const raw = String(input || "").trim();
+  if (!raw.startsWith("/")) throw Object.assign(new Error("cwd must be an absolute project path"), { status: 400 });
+  const dir = resolve(raw);
+  if (!insideAllowedRoots(realpathOf(dir))) {
+    throw Object.assign(new Error("cwd must be inside an allowed root: " + ALLOWED_ROOTS.join(", ")), { status: 400 });
+  }
+  let st;
+  try { st = statSync(dir); } catch { throw Object.assign(new Error("cwd does not exist"), { status: 400 }); }
+  if (!st.isDirectory()) throw Object.assign(new Error("cwd is not a directory"), { status: 400 });
+  return dir;
 }
 
 const MIME = {
@@ -229,6 +265,23 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
+// ZWUI-088: which UI surface is on the wire. Resolved per call, never cached
+// at boot — serveStatic re-checks the build on every request, so a verdict
+// frozen at startup would stop describing the wire as soon as web/dist
+// appears or disappears (the server picks that up without a restart).
+function uiStatus() {
+  const buildPresent = existsSync(join(WEB_DIST, "index.html"));
+  const serving = UI_MODE === "modern" && buildPresent ? "modern" : "legacy";
+  let warning = null;
+  if (UI_MODE !== "modern" && UI_MODE !== "legacy") {
+    warning = `unknown ZCODE_UI "${UI_MODE}" — serving the legacy UI (expected "modern" or "legacy")`;
+  } else if (UI_MODE === "modern" && !buildPresent) {
+    warning = `web/dist not found at ${WEB_DIST} — serving the LEGACY UI instead of the modern one. `
+      + `Build it: npm --prefix web run build (picked up on the next request; no restart needed)`;
+  }
+  return { requested: UI_MODE, serving, buildPresent, warning };
+}
+
 function serveStatic(res, pathname) {
   const serveFile = (file, cache = "no-store") => {
     res.writeHead(200, {
@@ -239,7 +292,7 @@ function serveStatic(res, pathname) {
     res.end(readFileSync(file));
   };
 
-  if (UI_MODE === "modern" && existsSync(join(WEB_DIST, "index.html"))) {
+  if (uiStatus().serving === "modern") {
     // hashed Vite assets are content-addressed → immutable caching
     const assetsDir = join(WEB_DIST, "assets");
     if (pathname.startsWith("/assets/")) {
@@ -360,6 +413,11 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
   }
   const variants = legacyModelCfg?.reasoning?.variants;
   if (Array.isArray(variants) && variants.length) levels = variants.map(String);
+  // Desktop parity (Rizky 2026-12-19): GPT/Gemini/Grok expose effort levels,
+  // not just disabled/enabled.
+  if ((!levels || levels.join() === "disabled,enabled") && /(gpt|gemini|grok|o[0-9])/i.test(modelId)) {
+    levels = ["low", "medium", "high", "xhigh", "max"];
+  }
   return levels && levels.length ? levels : null;
 }
 
@@ -367,6 +425,48 @@ function deriveReasoningLevels(providerId, modelId, legacyModelCfg) {
 // selector. Internal entries carry the provider apiKey (server-side only —
 // never send to the client). Returns [] when unconfigured.
 function listModels({ withKeys = false } = {}) {
+  // Desktop parity (ZWUI-097): list from the desktop app's
+  // v2/provider_config.json when present — same providers, order, names,
+  // models and reasoning levels as desktop. Legacy cli/config.json is the
+  // fallback only.
+  try {
+    const desktopPath = join(config.zcodeHome, "v2", "provider_config.json");
+    if (existsSync(desktopPath)) {
+      const doc = JSON.parse(readFileSync(desktopPath, "utf8"));
+      const cfg = doc?.config || {};
+      const rules = cfg.providerConfigRules?.providerRules || [];
+      const order = Array.isArray(cfg.providerOrder) ? cfg.providerOrder : [];
+      const sorted = [...rules].sort((a, b) => {
+        const ia = order.indexOf(a.providerId); const ib = order.indexOf(b.providerId);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      });
+      const modelRules = cfg.modelConfigRules?.providerModelRules || [];
+      const levelsFor = (pid, mid) => {
+        const r = modelRules.find((x) => x.providerId === pid && x.modelId === mid);
+        const values = r?.config?.optionSpecs?.reasoningLevel?.values;
+        return Array.isArray(values) && values.length ? values.map(String) : deriveReasoningLevels(pid, mid, null);
+      };
+      const def = cfg.defaultModelSelection;
+      const main = def?.providerId && def?.modelId ? `${def.providerId}/${def.modelId}` : null;
+      const out = [];
+      for (const rule of sorted) {
+        const pid = rule.providerId; if (!pid) continue;
+        const c = rule.config || {};
+        const ids = [...new Set([...(c.personalModelIds || []), ...(c.modelOrder || [])])];
+        for (const modelId of ids) {
+          const ref = `${pid}/${modelId}`;
+          const levels = levelsFor(pid, modelId);
+          out.push({
+            ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
+            model: modelId, displayName: modelId, isDefault: ref === main,
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+            ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
+          });
+        }
+      }
+      if (out.length) return out;
+    }
+  } catch { /* fall through to legacy */ }
   try {
     const cfg = JSON.parse(readFileSync(cliStatus().configPath, "utf8"));
     const providers = cfg.provider || {};
@@ -388,7 +488,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels[0] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),
@@ -589,6 +689,10 @@ async function handleApi(req, res, url) {
       activeJobs: jobs.activeCount,
       maxJobs: config.maxJobs,
       authRequired: Boolean(TOKEN),
+      // ZWUI-088: which UI surface is actually served — a default-mode server
+      // with no web/dist falls back to the legacy page, and that substitution
+      // must be visible to an operator, not inferred from the page they get
+      ui: uiStatus(),
     });
   }
 
@@ -605,6 +709,9 @@ async function handleApi(req, res, url) {
       // at pick time instead of after a full base64 round trip
       maxUploadBytes: config.maxUploadBytes,
       maxAttachments: MAX_ATTACHMENTS,
+      // ZWUI-105: project shell capability (python3 PTY helper on server);
+      // fail-closed without a configured token (Dot round2 P1)
+      shell: shellCapabilityView(),
     });
   }
 
@@ -648,11 +755,11 @@ async function handleApi(req, res, url) {
     try {
       // ZWUI-082: per-row live flag from the shared store — the sidebar's
       // working loader must reflect ANY writer (desktop/CLI/web)
-      const sessions = store.list(dir).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+      const sessions = store.list(dir).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
       return sendJson(res, 200, { cwd: dir, sessions });
     } catch (e) {
       // ZWUI-018: real DB failures are 5xx with the reason — never an empty list
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -717,6 +824,8 @@ async function handleApi(req, res, url) {
           return sendJson(res, 403, { error: "session outside allowed roots" });
         }
         session.goal = store.goal(session.id);
+        session.lastModel = store.lastModel(session.id);
+        session.subagents = store.subagents(session.id);
         const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 5, 1), 400);
         const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
         page = store.transcript(session.id, { limit, offset });
@@ -725,7 +834,7 @@ async function handleApi(req, res, url) {
         todos = store.todos(session.id);
       }
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
     return sendJson(res, 200, {
@@ -745,6 +854,10 @@ async function handleApi(req, res, url) {
       // report its job id so a reloaded browser can adopt the live stream
       // instead of degrading to store polling.
       activeJobId: jobs.activeJobForSession(session.id)?.id ?? null,
+      // ZWUI-101: server-side queued sends (refresh-persistent chips)
+      queue: jobs.queueForSession(session.id),
+      // Dot round4 P2: SESSION_REPLACED failed prompt cards for this session
+      failedQueue: jobs.failedForSession(session.id),
       // completed-turn working time (the desktop's "Worked for …" figure);
       // the live turn's elapsed time is added client-side
       workedMs,
@@ -1069,7 +1182,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 404, { error: "session not found (or outside allowed roots)" });
     }
     try {
-      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers });
+      const result = await jobs.resolveUserInput({ sessionId: userInputMatch[1], requestId: userInputMatch[2], action, answers, cwd });
       return sendJson(res, 200, { ok: true, action: result.action });
     } catch (e) {
       return sendJson(res, e.status || 500, { error: e.message, code: e.code });
@@ -1172,8 +1285,29 @@ async function handleApi(req, res, url) {
       }
     }
 
-    const mode = config.allowedModes.includes(body.mode) ? body.mode : "plan";
+    // mode is never silently coerced to Build (Dot round1 P2): an explicit
+    // unsupported mode is a 400; omission falls back to the safest mode
+    // (plan), and if plan itself is not allowed the caller must choose.
+    let mode;
+    if (body.mode === undefined || body.mode === null || body.mode === "") {
+      mode = config.allowedModes.includes("plan") ? "plan" : null;
+      if (!mode) {
+        return sendJson(res, 400, { error: "mode is required (no safe default mode is allowed)", code: "BAD_MODE", modes: config.allowedModes });
+      }
+    } else if (config.allowedModes.includes(body.mode)) {
+      mode = body.mode;
+    } else {
+      return sendJson(res, 400, { error: `mode "${body.mode}" is not supported`, code: "BAD_MODE", modes: config.allowedModes });
+    }
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
+    // ZWUI-101: an explicit model choice that does not resolve is an error,
+    // never a silent fall-back to the session's previous model
+    if (body.model && !modelEntry) {
+      return sendJson(res, 400, {
+        error: `model "${body.model}" is not available on this host — pick a model from /api/models`,
+        code: "BAD_MODEL",
+      });
+    }
     // reasoning level: optional per-send choice, validated against the
     // model's derived levels (builtin rules or the user's variants)
     let reasoningLevel = typeof body.reasoningLevel === "string" ? body.reasoningLevel.trim() : "";
@@ -1218,11 +1352,16 @@ async function handleApi(req, res, url) {
         model: modelEntry?.ref || null,
         attachments,
         reasoningLevel,
+        // Dot round3 P2: consent is payload identity on BOTH idempotency
+        // paths (this lookup and JobManager.start) — same key + changed
+        // consent conflicts instead of replaying the unconfirmed job
+        confirmNewSession: body.confirmNewSession === true,
       });
       if (existing) {
         return sendJson(res, 200, {
           jobId: existing.id, sessionId: existing.sessionId, cwd: existing.cwd,
           mode: existing.mode, model: existing.modelRef || null, replayed: true,
+          status: existing.status, queued: existing.status === "queued",
         });
       }
     } catch (e) {
@@ -1230,7 +1369,7 @@ async function handleApi(req, res, url) {
     }
 
     try {
-      const { job, replayed } = jobs.start({
+      const { job, replayed, queued, position } = jobs.start({
         text,
         sessionId,
         cwd,
@@ -1241,10 +1380,13 @@ async function handleApi(req, res, url) {
         modelBaseUrl: modelEntry?.baseURL || null,
         attachments,
         requestId,
+        confirmNewSession: body.confirmNewSession === true,
       });
       job.modelRef = modelEntry?.ref || null;
       return sendJson(res, replayed ? 200 : 202, {
         jobId: job.id, sessionId: job.sessionId, cwd, mode, model: modelEntry?.ref || null, replayed,
+        // ZWUI-101: confirm queued vs started so senders can show it
+        status: job.status, queued: !!queued, ...(queued ? { position } : {}),
       });
     } catch (e) {
       return sendJson(res, e.status || 500, { error: e.message, code: e.code });
@@ -1262,12 +1404,25 @@ async function handleApi(req, res, url) {
       sessionId: job.sessionId,
       cwd: job.cwd,
       mode: job.mode,
+      model: job.modelRef || null,
+      reasoningLevel: job.reasoningLevel || null,
       createdAt: job.createdAt,
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
       exitCode: job.exitCode,
       error: job.error,
       timedOut: job.timedOut,
+    });
+  }
+
+  // ZWUI-101: queued sends for one session (lightweight chip polling)
+  const queueMatch = route.match(/^\/api\/sessions\/(sess_[A-Za-z0-9_-]+)\/queue$/);
+  if (queueMatch && req.method === "GET") {
+    return sendJson(res, 200, {
+      sessionId: queueMatch[1],
+      activeJobId: jobs.activeJobForSession(queueMatch[1])?.id ?? null,
+      queue: jobs.queueForSession(queueMatch[1]),
+      failedQueue: jobs.failedForSession(queueMatch[1]),
     });
   }
 
@@ -1281,17 +1436,17 @@ async function handleApi(req, res, url) {
         // no root → latest across every allowed root (search dialog's
         // "latest 50 sessions" empty state)
         // ZWUI-082: active flag per row — any writer (desktop/CLI/web)
-        const sessions = store.recent(ALLOWED_ROOTS, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+        const sessions = store.recent(ALLOWED_ROOTS, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
         return sendJson(res, 200, { sessions });
       }
       const abs = resolve(rootParam);
       if (!ALLOWED_ROOTS.some((r) => abs === r || abs.startsWith(r + sep))) {
         return sendJson(res, 403, { error: "root outside allowed roots" });
       }
-      const sessions = store.recentUnder(abs, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active }));
+      const sessions = store.recentUnder(abs, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
       return sendJson(res, 200, { sessions });
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -1382,7 +1537,7 @@ async function handleApi(req, res, url) {
       }
       return sendJson(res, 200, { results });
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -1558,6 +1713,232 @@ async function handleApi(req, res, url) {
     return sendJson(res, canceled ? 200 : 404, canceled ? { canceled: true } : { error: "job not found or already finished" });
   }
 
+  // ZWUI-104: edit a still-queued send from the queue panel
+  const queuedEditMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/queued$/);
+  if (queuedEditMatch && req.method === "PATCH") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const text = String(body.text || "").trim();
+    if (!text) return sendJson(res, 400, { error: "text required" });
+    const queue = jobs.editQueued(queuedEditMatch[1], text);
+    if (!queue) return sendJson(res, 404, { error: "queued job not found" });
+    return sendJson(res, 200, { ok: true, queue });
+  }
+
+  // Dot round4 P2: explicit user decision on a SESSION_REPLACED failed
+  // prompt card (restored to composer / dismissed) clears it for viewers
+  const failedDismissMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/failed-queued$/);
+  if (failedDismissMatch && req.method === "DELETE") {
+    const dismissed = jobs.dismissFailedQueued(failedDismissMatch[1]);
+    return sendJson(res, dismissed ? 200 : 404, dismissed ? { ok: true } : { error: "failed queued card not found" });
+  }
+
+  // Dot round5 P2: idempotent retry of a failed card per failed-job
+  // identity (double-click / two viewers = one turn). Attachments are
+  // re-authorized against the uploads dir; a vanished file is an
+  // explicit reattach error, never a silent text-only retry. The card
+  // stays until the retry job terminally succeeds.
+  const failedRetryMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/failed-queued\/retry$/);
+  if (failedRetryMatch && req.method === "POST") {
+    let body = {};
+    try { body = JSON.parse(await readBody(req) || "{}"); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const card = jobs.findFailedCard(failedRetryMatch[1]);
+    if (!card) return sendJson(res, 404, { error: "failed queued card not found" });
+    // Dot round7 P2: replay an active attempt BEFORE validation — a
+    // second viewer's request can neither clear it nor dispatch twice.
+    const active = jobs.activeRetryFor(failedRetryMatch[1]);
+    if (active) return sendJson(res, 200, { jobId: active.job.id, sessionId: active.job.sessionId, status: active.job.status, queued: active.job.status === "queued", replayed: true, card: active.card });
+    const upDir = uploadsDir();
+    const missing = (card.attachments || []).filter((a) => !resolve(String(a)).startsWith(upDir + sep) || !existsSync(resolve(String(a))));
+    if (missing.length) {
+      // Dot round6 P2: rejection surfaces on the card (broadcast to all
+      // viewers), draft/card retained, NO job started pre-accept.
+      const msg = "attachment no longer available — reattach the file(s) and resend";
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", msg);
+      return sendJson(res, 400, { error: msg, code: "ATTACHMENT_MISSING", rejected: missing, card: kept });
+    }
+    const modelEntry = card.model ? listModels({ withKeys: true }).find((m) => m.ref === card.model) || null : null;
+    if (card.model && !modelEntry) return sendJson(res, 400, { error: `model "${card.model}" is not available on this host`, code: "BAD_MODEL" });
+    // Dot round6+8 P2: retry cwd is bound to the CANONICAL directory of
+    // the server-resolved replacement session, never client-supplied.
+    // The stored directory must validate as-is (non-blank, existing,
+    // canonical inside allowed roots) — safeCwd must NOT reinterpret
+    // an outside stored path as a workspace-relative name. Rejection
+    // is recorded on the card, retained, no job started. A client cwd
+    // that disagrees also fails pre-dispatch, card retained.
+    let cwd;
+    try { cwd = retryTargetDirectory(card, store, REAL_ROOTS); } catch (e) {
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", e.message);
+      return sendJson(res, e.status || 409, { error: e.message, code: e.code, card: kept });
+    }
+    if (body.cwd && realpathOf(resolve(String(body.cwd))) !== realpathOf(cwd)) {
+      const msg = "retry cwd does not match the replacement session directory";
+      const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", msg);
+      return sendJson(res, 409, { error: msg, code: "SESSION_CONTEXT_MISMATCH", canonicalDirectory: cwd, card: kept });
+    }
+    try {
+      const r = jobs.retryFailedQueued(failedRetryMatch[1], {
+        cwd, mode: card.mode, model: modelEntry?.ref || null,
+        reasoningLevel: card.reasoningLevel || undefined,
+        modelApiKey: modelEntry?.apiKey || null, modelBaseUrl: modelEntry?.baseURL || null,
+      });
+      return sendJson(res, r.replayed ? 200 : 202, {
+        jobId: r.job.id, sessionId: r.job.sessionId, status: r.job.status,
+        queued: !!r.queued, replayed: r.replayed, card: r.card,
+      });
+    } catch (e) { return sendJson(res, e.status || 500, { error: e.message, code: e.code }); }
+  }
+
+
+  // ZWUI-105 (#63): per-project interactive shell. FAIL-CLOSED auth
+  // (Dot round2 P1): a configured token is required for EVERY shell
+  // operation and stream — token unset means no shell, never the
+  // shared gate's authorized-by-default. SSE additionally accepts a
+  // single-use ticket, but tickets are only issued below to callers
+  // that already passed shellAuthOk. cwd is confined to allowed roots.
+  const isShellRoute = route === "/api/shells" || route === "/api/shell-ticket" || /^\/api\/shells\/[0-9a-f-]{16,64}(?:\/(?:input|resize|restart|stream))?$/.test(route);
+  if (isShellRoute && !shellAuthOk(req)) {
+    // the stream may still authenticate with its single-use ticket
+    const streamTicket = route.endsWith("/stream") ? url.searchParams.get("ticket") : null;
+    if (!(TOKEN && streamTicket)) {
+      return sendJson(res, 401, {
+        error: TOKEN ? "unauthorized" : "project shell requires ZCODE_WEB_TOKEN to be configured",
+        code: "SHELL_AUTH_REQUIRED",
+      });
+    }
+  }
+  if (route === "/api/shells" && req.method === "GET") {
+    let dir;
+    try { dir = safeShellCwd(url.searchParams.get("cwd")); }
+    catch { return sendJson(res, 400, { error: "cwd outside workspace root" }); }
+    return sendJson(res, 200, { cwd: dir, shells: shells.list(dir), capability: shellCapabilityView() });
+  }
+  if (route === "/api/shells" && req.method === "POST") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    let dir;
+    try { dir = safeShellCwd(body.cwd); }
+    catch { return sendJson(res, 400, { error: "cwd outside workspace root" }); }
+    try {
+      return sendJson(res, 201, { shell: shells.create(dir, { cols: body.cols, rows: body.rows }) });
+    } catch (e) {
+      return sendJson(res, e.status || 500, { error: e.message });
+    }
+  }
+  const shellMatch = route.match(/^\/api\/shells\/([0-9a-f-]{16,64})(?:\/(input|resize|restart|stream))?$/);
+  if (shellMatch) {
+    const [, shellId, action] = shellMatch;
+    const shell = shells.get(shellId);
+    if (!action && req.method === "DELETE") {
+      if (!shell) return sendJson(res, 404, { error: "shell not found" });
+      return sendJson(res, 200, shells.kill(shellId));
+    }
+    if (action === "stream" && req.method === "GET") {
+      const ticket = url.searchParams.get("ticket");
+      const bearerOk = shellAuthOk(req);
+      const ticketOk = Boolean(TOKEN) && !bearerOk && consumeSseTicket(ticket, shellId);
+      if (!bearerOk && !ticketOk) {
+        if (ticket) {
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+          res.write(`data: ${JSON.stringify({ kind: "ticket-expired", shellId })}\n\n`);
+          return res.end();
+        }
+        res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify({ error: "unauthorized" }));
+      }
+      if (!shell) return sendJson(res, 404, { error: "shell not found" });
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+      const write = (event) => {
+        if (event.seq) res.write(`id: ${event.seq}\n`);
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      let cursor = Number(url.searchParams.get("lastSeq")) || 0;
+      const lastIdHeader = req.headers["last-event-id"];
+      if (lastIdHeader && Number(lastIdHeader) > cursor) cursor = Number(lastIdHeader);
+      // scrollback replay first (refresh persistence), then live output
+      for (const event of shells.replay(shell, cursor)) write(event);
+      write({ kind: "hello", shell: shells.view(shell), latest: shell.seq });
+      if (shell.status !== "running") {
+        write({ kind: "exit", exitCode: shell.exitCode, reason: shell.exitReason });
+        return res.end();
+      }
+      shell.subscribers.add(write);
+      const heartbeat = setInterval(() => res.write(": ping\n\n"), 15_000);
+      req.on("close", () => { clearInterval(heartbeat); shell.subscribers.delete(write); });
+      return;
+    }
+    if (!shell) return sendJson(res, 404, { error: "shell not found" });
+    if (action === "restart" && req.method === "POST") {
+      return sendJson(res, 200, { shell: shells.restart(shellId) });
+    }
+    if ((action === "input" || action === "resize") && req.method === "POST") {
+      let body;
+      try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+      try {
+        const view = action === "input"
+          ? shells.input(shellId, body.data)
+          : shells.resize(shellId, body.cols, body.rows);
+        return sendJson(res, 200, { shell: view });
+      } catch (e) {
+        return sendJson(res, e.status || 500, { error: e.message });
+      }
+    }
+  }
+  if (route === "/api/shell-ticket" && req.method === "POST") {
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
+    const shellId = String(body.shellId || "");
+    if (!shells.get(shellId)) return sendJson(res, 404, { error: "shell not found" });
+    return sendJson(res, 200, { ticket: issueSseTicket(shellId) });
+  }
+
+  // ZWUI-104: realtime ticket (same single-use ticket discipline as the
+  // per-job SSE; scope key is the literal "realtime")
+  if (route === "/api/realtime-ticket" && req.method === "POST") {
+    return sendJson(res, 200, { ticket: issueSseTicket("realtime") });
+  }
+
+  // ZWUI-104: the single realtime channel. Replay from the client's
+  // cursor first (gap -> explicit resync marker), then live events.
+  // Auth: bearer or single-use ?ticket= (EventSource cannot set headers).
+  if (route === "/api/realtime" && req.method === "GET") {
+    const ticket = url.searchParams.get("ticket");
+    const bearerOk = isAuthorized(req);
+    const ticketOk = !bearerOk && consumeSseTicket(ticket, "realtime");
+    if (!bearerOk && !ticketOk) {
+      if (ticket) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+        res.write(`data: ${JSON.stringify({ kind: "ticket-expired" })}\n\n`);
+        return res.end();
+      }
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: "unauthorized" }));
+    }
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+    let cursor = Number(url.searchParams.get("lastEventId")) || 0;
+    const lastIdHeader = req.headers["last-event-id"];
+    if (lastIdHeader && Number(lastIdHeader) > cursor) cursor = Number(lastIdHeader);
+    const write = (event) => {
+      res.write(`id: ${event.seq}\n`);
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+    const { events, gap, latest } = jobs.realtime.replay(cursor);
+    if (gap) res.write(`data: ${JSON.stringify({ kind: "resync", latest })}\n\n`);
+    for (const event of events) write(event);
+    res.write(`data: ${JSON.stringify({ kind: "hello", latest })}\n\n`);
+    const unsubscribe = jobs.realtime.subscribe(write);
+    // Seed the shared-store signature NOW (not on the 5s mtime tick): a
+    // desktop write landing before the first tick would otherwise be
+    // absorbed into the seed signature and never published live.
+    checkStoreChanged();
+    // data ping (not just a comment) so the client can show last-event age
+    const heartbeat = setInterval(() => {
+      try { res.write(`data: ${JSON.stringify({ kind: "ping", at: Date.now() })}\n\n`); } catch {}
+    }, 15_000);
+    req.on("close", () => { clearInterval(heartbeat); unsubscribe(); });
+    return;
+  }
+
   // SSE ticket: the browser exchanges its bearer token for a short-lived,
   // job-scoped ticket so EventSource never carries the token in a URL.
   if (route === "/api/sse-ticket" && req.method === "POST") {
@@ -1670,7 +2051,7 @@ const server = createServer(async (req, res) => {
         });
       }
       // SSE authenticates inside handleApi (bearer OR short-lived ticket)
-      const isSse = /^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) && req.method === "GET";
+      const isSse = (/^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) || url.pathname === "/api/realtime" || /^\/api\/shells\/[0-9a-f-]+\/stream$/.test(url.pathname)) && req.method === "GET";
       if (!isSse && !isAuthorized(req)) return sendJson(res, 401, { error: "unauthorized" });
       return await handleApi(req, res, url);
     }
@@ -1681,6 +2062,79 @@ const server = createServer(async (req, res) => {
   }
 });
 
+// ZWUI-104: shared-store watcher — a desktop-started turn, rename, or new
+// session changes the recent signature; publish it so open web views
+// refresh the sidebar/transcript live instead of on the 10-30s polls.
+let storeSignature = null;
+let storeMtime = 0;
+let storeSeedFailed = false; // a seed attempt failed: recovery must publish
+let storeRetryTimer = null;
+function scheduleStoreRetry() {
+  if (storeRetryTimer) return;
+  // async retry off the request path: the DB read itself is tight-bound
+  // (DB_BUSY_TIMEOUT_MS), so retrying here never blocks the event loop
+  storeRetryTimer = setTimeout(() => { storeRetryTimer = null; checkStoreChanged(); }, 250);
+  storeRetryTimer.unref();
+}
+function checkStoreChanged() {
+  if (!jobs.realtime.subscriberCount) { storeSignature = null; storeSeedFailed = false; return; }
+  let rows;
+  try {
+    rows = store.recent(ALLOWED_ROOTS, 50);
+  } catch {
+    // DB missing/locked: fail fast (tight bound), retry asynchronously —
+    // a failed SEED must not absorb the first live update on recovery
+    if (!storeSignature) storeSeedFailed = true;
+    scheduleStoreRetry();
+    return;
+  }
+  const signature = new Map(rows.map((r) => [r.id, `${r.updatedAt}|${r.title || ""}`]));
+  if (storeSignature) {
+    const changed = [];
+    for (const [id, sig] of signature) if (storeSignature.get(id) !== sig) changed.push(id);
+    for (const id of storeSignature.keys()) if (!signature.has(id)) changed.push(id);
+    if (changed.length) {
+      jobs.realtime.publish("session.updated", { sessionIds: changed });
+    }
+  } else if (storeSeedFailed) {
+    // seed recovered after a failure: whatever changed while we were
+    // blind is the first live update — publish it, don't absorb it
+    storeSeedFailed = false;
+    if (signature.size) jobs.realtime.publish("session.updated", { sessionIds: [...signature.keys()] });
+  }
+  storeSignature = signature;
+}
+// Event-driven, not a tight poll: a 2s DB read loop collided with other
+// writers ("database is locked" in rollback-journal mode). fs.watch +
+// 400ms debounce queries only after a write burst settles; a slow mtime
+// fallback covers filesystems where watch events get dropped.
+let storeDebounce = null;
+const scheduleStoreCheck = () => {
+  if (storeDebounce) clearTimeout(storeDebounce);
+  storeDebounce = setTimeout(() => { storeDebounce = null; checkStoreChanged(); }, 400);
+  storeDebounce.unref();
+};
+try {
+  const dbPath = cliStatus().dbPath;
+  const watcher = watch(dirname(dbPath), (_event, filename) => {
+    if (!filename || String(filename).startsWith(basename(dbPath))) scheduleStoreCheck();
+  });
+  watcher.unref();
+} catch { /* DB dir may not exist yet — mtime fallback below still runs */ }
+const storeWatcher = setInterval(() => {
+  if (!jobs.realtime.subscriberCount) { storeSignature = null; storeMtime = 0; return; }
+  try {
+    const dbPath = cliStatus().dbPath;
+    const mtime = Math.max(
+      statSync(dbPath).mtimeMs,
+      existsSync(dbPath + "-wal") ? statSync(dbPath + "-wal").mtimeMs : 0,
+    );
+    if (mtime !== storeMtime) { storeMtime = mtime; scheduleStoreCheck(); }
+    else if (!storeSignature) checkStoreChanged(); // first subscriber: seed signature
+  } catch { /* DB not created yet */ }
+}, Number(process.env.ZCODE_STORE_WATCH_MS || 5000));
+storeWatcher.unref();
+
 server.listen(PORT, HOST, () => {
   const cli = cliStatus();
   const runtime = cliRuntimeStatus();
@@ -1690,5 +2144,10 @@ server.listen(PORT, HOST, () => {
   console.log(`  zcode home: ${config.zcodeHome}`);
   console.log(`  sessions db: ${cli.dbPath} (${cli.dbPresent ? "found" : "not yet created"})`);
   console.log(`  workspace : ${WORKSPACE_ROOT}`);
+  // ZWUI-088: name the UI surface actually served — a default-mode server
+  // with no web/dist used to fall back to the legacy page with nothing logged
+  const ui = uiStatus();
+  console.log(`  ui        : ${ui.serving}${ui.serving === "modern" ? ` (${WEB_DIST})` : ""}`);
+  if (ui.warning) console.log(`  WARNING   : ${ui.warning}`);
   console.log(`  auth      : ${TOKEN ? "bearer token required" : "OPEN (set ZCODE_WEB_TOKEN!)"}`);
 });

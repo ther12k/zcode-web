@@ -4,23 +4,28 @@
 // ZWUI-016 reducer; transport from the ZWUI-017 controller.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit} from "lucide-react";
+import { ArrowLeftRight, ArrowUp, ArrowUpRight, BadgeCheck, Brain, ChevronUp, Check, CheckCheck, ChevronDown, ChevronRight, Clock3, Coins, Copy, Eye, EyeOff, FileText, FoldVertical, FolderClosed, GitBranch, Globe, LoaderCircle, MessageSquare, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, SquarePen, SquareTerminal, Terminal, Unplug, Wrench, X, Zap, BrainCircuit, Braces, Bot, Swords} from "lucide-react";
 import { ZLogo, IconButton, Markdown, CheckMark, useDialogA11y, overlayOpen, relativeTime, formatBytes } from "../ui";
 import { randomUUID } from "../lib/uuid";
-import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
+import { ApiError, type ApiClient, type CommandInfo, type FileCard, type ModelInfo, type PermissionRequestLine, type FailedQueuedSend, type QueuedSend, type PermissionResolvedLine, type SessionDetail, type SessionInfo, type TimelineEvent, type TodoItem, type TranscriptTurn, type UserInputRequestLine, type UserInputResolvedLine } from "../api/client";
 import { PermissionCard } from "./PermissionCard";
 import { UserInputCard } from "./UserInputCard";
 import { isTerminal } from "../state/run";
 import * as runs from "../state/runManager";
+import { realtime } from "../state/realtime";
 import { snapshotSubmission, mayClearDraft, dequeueAfterSuccess, type Submission } from "../lib/submission";
 import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type ScannedIssueRef } from "../lib/issueRefs";
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
-import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels } from "../lib/modelPicker";
+import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
+import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
+import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
 const AgentTerminalDrawer = lazy(() => import("./Telemetry").then((m) => ({ default: m.AgentTerminalDrawer })));
 const TokenTelemetryDialog = lazy(() => import("./Telemetry").then((m) => ({ default: m.TokenTelemetryDialog })));
+// ZWUI-105: interactive project shell (xterm) also loads on demand
+const ProjectShellDrawer = lazy(() => import("./ProjectShell").then((m) => ({ default: m.ProjectShellDrawer })));
 
 // transcript page size: big enough that the user's own recent prompts are in
 // view when opening an agent-heavy session (tool runs chain many turns per
@@ -90,6 +95,7 @@ export function ChatPanel({
   );
   const [input, setInput] = useState(loadDraft(draftKey));
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const modelsRef = useRef<ModelInfo[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [modelQuery, setModelQuery] = useState("");
@@ -135,6 +141,14 @@ export function ChatPanel({
   // dialog, agent terminal drawer, relative/exact byline timestamps
   const [tokenDialog, setTokenDialog] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  // ZWUI-105: project shell drawer open state persists per project; the
+  // shells themselves live server-side and survive refresh/switch
+  const [shellOpen, setShellOpen] = useState(() => {
+    try { return localStorage.getItem(`zcode-shell-open:${cwd}`) === "1"; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(`zcode-shell-open:${cwd}`, shellOpen ? "1" : "0"); } catch {}
+  }, [cwd, shellOpen]);
   const [terminalClearedSig, setTerminalClearedSig] = useState<string | null>(null);
   const [exactTimes, setExactTimes] = useState(() => {
     // timestamps are the default reading mode; the View toggle restores
@@ -149,7 +163,21 @@ export function ChatPanel({
   // Desktop keeps follow-up prompts in a small client-side queue while the
   // current turn owns the session. They are immutable snapshots, so edits to
   // the next draft cannot mutate work that will be sent later.
-  const [queuedSubmissions, setQueuedSubmissions] = useState<Submission[]>([]);
+  const [queuedSubmissions, setQueuedSubmissions] = useState<Array<Submission & { queuedAt?: number }>>([]);
+  // ZWUI-101: sends queued SERVER-side (other tab/writer, or this tab after
+  // refresh) — chips come from the server, so they survive reload
+  const [serverQueue, setServerQueue] = useState<QueuedSend[]>([]);
+  // Dot round4 P2: SESSION_REPLACED failed prompt cards — preserved until
+  // the user explicitly restores to composer or dismisses (never forwarded)
+  const [failedQueue, setFailedQueue] = useState<FailedQueuedSend[]>([]);
+  // Dot round5 P2: retry POST in flight per failed card — button disabled
+  // so a double-click cannot submit two turns (server is idempotent too)
+  const [retryingFailed, setRetryingFailed] = useState<Set<string>>(new Set());
+  // ZWUI-104: inline edit of a server-queued send in the queue panel
+  const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
+  // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
+  // right rail) — running vs finished chips, polled while visible
+  const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -167,7 +195,7 @@ export function ChatPanel({
     try {
       const r = await client.models();
       if (seq !== modelLoadSeq.current) return;
-      setModels(r.models);
+      setModels(r.models); modelsRef.current = r.models;
       const prefs = loadPrefs();
       const savedModel = r.models.find((m) => m.ref === prefs.model);
       const availableRefs = new Set(r.models.map((m) => m.ref));
@@ -222,10 +250,10 @@ export function ChatPanel({
     setHistory({ turns: d.transcript, total: d.total, hasMore: d.hasMore });
     setSessionTokensTotal(d.tokensTotal ?? null);
     setContextTokens(d.contextTokens ?? null);
-    setExternalActive(!!d.runActive);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     setWorkedMs(d.workedMs ?? 0);
-    if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
+    if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
   // incremental refresh: match turns by message id — known turns update in
@@ -248,12 +276,12 @@ export function ChatPanel({
       if (!changed && cur.total === d.total && cur.hasMore === d.hasMore) return cur;
       return { turns: merged, total: d.total, hasMore: d.hasMore };
     });
-    setExternalActive(!!d.runActive);
+    setExternalActive(!!d.runActive); setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []);
     setExternalStartedAt(d.runStartedAt ?? null);
     if (d.workedMs != null) setWorkedMs(d.workedMs);
     if (d.tokensTotal != null) setSessionTokensTotal(d.tokensTotal);
     if (d.contextTokens != null) setContextTokens(d.contextTokens);
-    if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
+    if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
   // initial load — full replace only when the session (or an explicit
@@ -347,6 +375,79 @@ export function ChatPanel({
   }, [sessionId, run.phase, client, mergeSessionPage]);
 
   useEffect(() => {
+    if (!sessionId) { setServerQueue([]); setFailedQueue([]); return; }
+    let alive = true;
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.sessionQueue(sessionId).then((d) => { if (alive) { setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []); } }).catch(() => {}); };
+    tick();
+    const t = setInterval(tick, 4000);
+    return () => { alive = false; clearInterval(t); };
+  }, [sessionId, client]);
+
+  // ZWUI-104: realtime events reconcile this view instantly — queue
+  // snapshots replace the chips, a desktop-written turn merges into the
+  // transcript, sub-agents refresh. The polls above stay as fallback for
+  // a dropped channel (dot in the topbar says which mode we're in).
+  useEffect(() => {
+    if (!sessionId) return;
+    return realtime.subscribe((event) => {
+      if (event.type === "resync") {
+        if (document.visibilityState !== "visible") return;
+        void client.sessionQueue(sessionId).then((d) => { setServerQueue(d.queue ?? []); setFailedQueue(d.failedQueue ?? []); }).catch(() => {});
+        setSyncTick((t) => t + 1);
+        return;
+      }
+      const mine = event.sessionId === sessionId
+        || (event.type === "session.updated" && (event.sessionIds || []).includes(sessionId));
+      if (!mine) return;
+      if (event.type === "queue.changed" && event.queue) {
+        setServerQueue(event.queue);
+        if (event.failedQueue) setFailedQueue(event.failedQueue);
+      }
+      // Dot round4 P2: a queued send settled SESSION_REPLACED must surface
+      // as a failed prompt card in THIS view too — job.done alone only
+      // refreshed the transcript, where the unsent prompt has no entry.
+      if (event.type === "job.done" && event.code === "SESSION_REPLACED" && event.jobId) {
+        const card: FailedQueuedSend = {
+          jobId: event.jobId,
+          sessionId,
+          replacementSessionId: typeof event.replacementSessionId === "string" ? event.replacementSessionId : null,
+          code: "SESSION_REPLACED",
+          text: typeof event.text === "string" ? event.text : "",
+          model: typeof event.model === "string" ? event.model : null,
+          mode: typeof event.mode === "string" ? event.mode : "",
+          reasoningLevel: typeof event.reasoningLevel === "string" ? event.reasoningLevel : null,
+          attachments: Array.isArray(event.attachments) ? event.attachments.filter((a): a is string => typeof a === "string") : [],
+          error: typeof event.error === "string" ? event.error : "This queued message was not sent.",
+          createdAt: event.at,
+          failedAt: event.at,
+        };
+        setFailedQueue((all) => all.some((x) => x.jobId === card.jobId) ? all : [...all, card]);
+        setServerQueue((all) => all.filter((x) => x.jobId !== card.jobId));
+      }
+      // hidden tab: no fetches (ZWUI-101/103 discipline) — the queue
+      // snapshot above is local state; transcript/subagent refresh waits
+      // for the visibility-return sync. job.started/done need no queue
+      // refetch either: queue.changed snapshots follow both (ZWUI-076).
+      if (document.visibilityState !== "visible") return;
+      if (event.type === "session.updated" || event.type === "job.done") {
+        // merge by turn id (no reload flash); a locally-attached run's own
+        // stream is fresher, so only merge when this view isn't streaming
+        if (!localBusyRef.current) setSyncTick((t) => t + 1);
+        void client.session(sessionId, 1, 0).then((d) => setSubagents(d.session.subagents || [])).catch(() => {});
+      }
+    });
+  }, [sessionId, client]);
+
+  useEffect(() => {
+    if (!sessionId) { setSubagents([]); return; }
+    let alive = true;
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagents(d.session.subagents || []); }).catch(() => {}); };
+    tick();
+    const t = setInterval(tick, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [sessionId, client]);
+
+  useEffect(() => {
     if (lastKey.current !== draftKey) { setInput(loadDraft(draftKey)); setAttachments([]); setMenu(null); draftRevRef.current = 0; lastKey.current = draftKey; }
   }, [draftKey]);
   // injected drafts (skills launcher) land in the composer, keeping what's
@@ -405,6 +506,26 @@ export function ChatPanel({
   // "↓ latest" pill when the reader is away from the bottom — the standard
   // chat affordance for getting back after reading history
   const [showJumpLatest, setShowJumpLatest] = useState(false);
+  // chat minimap (right rail): proportional turn bars + viewport box,
+  // click/drag to jump. Measured from the live DOM so heights stay honest.
+  const [minimap, setMinimap] = useState<{ items: { id: string; role: string; top: number; height: number; label: string }[]; viewTop: number; viewHeight: number; scrollable: boolean }>({ items: [], viewTop: 0, viewHeight: 100, scrollable: false });
+  const measureMinimap = () => {
+    const el = scroll.current; if (!el) return;
+    const total = el.scrollHeight || 1;
+    const items = [...el.querySelectorAll<HTMLElement>("[data-minimap-turn]")].map((n) => ({
+      id: n.dataset.minimapTurn || "", role: n.dataset.minimapRole || "agent",
+      top: (n.offsetTop / total) * 100, height: Math.max(0.7, (n.offsetHeight / total) * 100),
+      label: (n.dataset.minimapLabel || "").slice(0, 80),
+    }));
+    setMinimap({ items, viewTop: (el.scrollTop / total) * 100, viewHeight: Math.min(100, (el.clientHeight / total) * 100), scrollable: total > el.clientHeight * 1.15 });
+  };
+  useEffect(() => { const r = requestAnimationFrame(measureMinimap); const t = setTimeout(measureMinimap, 350); window.addEventListener("resize", measureMinimap); return () => { cancelAnimationFrame(r); clearTimeout(t); window.removeEventListener("resize", measureMinimap); }; }, [history, detailsHidden, sessionId]);
+  const minimapJump = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = scroll.current; if (!el) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    el.scrollTop = ratio * el.scrollHeight - el.clientHeight / 2;
+  };
   const [externalTick, setExternalTick] = useState(0);
   // first-turn identity of the previous history commit — a CHANGED first id
   // means turns were PREPENDED (load older), not appended: never chase the
@@ -524,12 +645,29 @@ export function ChatPanel({
 
   async function copyText(id: string, text: string) {
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("no async clipboard");
       await navigator.clipboard.writeText(text);
-      setCopied(id);
-      setTimeout(() => setCopied(null), 1800);
     } catch {
-      onNotify("Clipboard is unavailable in this browser.", "error");
+      // ZWUI-103: plain-HTTP access (phone via tailnet IP) has no async
+      // clipboard — legacy execCommand copy still works there. HTTPS
+      // (Tailscale Serve) keeps the modern path above.
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+      if (!ok) {
+        onNotify("Clipboard is unavailable in this browser.", "error");
+        return;
+      }
     }
+    setCopied(id);
+    setTimeout(() => setCopied(null), 1800);
   }
 
   // Session fork (agent engine): copy this session's history up to and
@@ -660,6 +798,43 @@ export function ChatPanel({
     }
   }, [onNotify]);
 
+  // Prefetch the next older page as soon as the user starts scrolling up
+  // toward it, so reaching the top applies an already-loaded page instead
+  // of waiting on the request. The cache is keyed by session + offset and
+  // consumed by loadOlder below.
+  const olderCacheRef = useRef<{ sessionId: string; offset: number; promise: Promise<any> } | null>(null);
+  useEffect(() => { olderCacheRef.current = null; }, [sessionId]);
+  const prefetchOlder = useCallback(() => {
+    if (!sessionId || historyLoading || !history.hasMore) return;
+    const offset = history.turns.length;
+    const cached = olderCacheRef.current;
+    if (cached?.sessionId === sessionId && cached.offset === offset) return;
+    const promise = client.session(sessionId, HISTORY_PAGE, offset);
+    olderCacheRef.current = { sessionId, offset, promise };
+    void promise.catch(() => {
+      if (olderCacheRef.current?.promise === promise) olderCacheRef.current = null;
+    });
+  }, [sessionId, historyLoading, history.hasMore, history.turns.length, client]);
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    let lastTop = el.scrollTop;
+    const onScroll = () => {
+      const top = el.scrollTop;
+      const scrollingUp = top < lastTop;
+      lastTop = top;
+      if (scrollingUp && top < Math.max(2400, el.clientHeight * 3)) prefetchOlder();
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [prefetchOlder]);
+  // After a prepend, if the reading position is still near the top,
+  // prepare the following page too.
+  useEffect(() => {
+    const el = scroll.current;
+    if (el && el.scrollTop < Math.max(2400, el.clientHeight * 3)) prefetchOlder();
+  }, [history.turns.length, prefetchOlder]);
+
   // scrollback: prepend the next older page, keeping the reading position.
   // The restore must run AFTER React commits the prepended nodes — a single
   // rAF can beat the commit and leave the viewport at the top of the newly
@@ -677,12 +852,16 @@ export function ChatPanel({
     const anchorTop = anchor?.offsetTop ?? 0;
     const delta = el ? el.scrollTop - anchorTop : 0;
     try {
-      const d = await client.session(sessionId, HISTORY_PAGE, history.turns.length);
+      const offset = history.turns.length;
+      const cached = olderCacheRef.current;
+      const useCache = cached?.sessionId === sessionId && cached.offset === offset;
+      const d = await (useCache ? cached.promise : client.session(sessionId, HISTORY_PAGE, offset));
+      if (useCache) olderCacheRef.current = null;
       setHistory((h) => {
         // ZWUI-062: prepend by stable id — a shifted page (new turns landed
         // server-side between loads) must not duplicate rows already held
         const known = new Set(h.turns.map((t) => t.id));
-        const fresh = d.transcript.filter((t) => !known.has(t.id));
+        const fresh = d.transcript.filter((t: TranscriptTurn) => !known.has(t.id));
         return { turns: [...fresh, ...h.turns], total: d.total, hasMore: d.hasMore };
       });
       // restore after the prepend COMMITS: double-rAF puts the first read
@@ -709,6 +888,21 @@ export function ChatPanel({
       setLoadingOlder(false);
     }
   }, [sessionId, loadingOlder, history.turns.length, client, onNotify]);
+
+  // infinite scroll: scrolling near the top loads older turns automatically
+  const olderSentinel = useRef<HTMLDivElement | null>(null);
+  const loadOlderRef = useRef(loadOlder);
+  loadOlderRef.current = loadOlder;
+  useEffect(() => {
+    const node = olderSentinel.current;
+    if (!node || !history.hasMore || historyLoading) return;
+    const io = new IntersectionObserver(
+      (entries) => { if (entries.some((e) => e.isIntersecting)) void loadOlderRef.current(); },
+      { root: scroll.current, rootMargin: "1200px 0px 0px 0px" },
+    );
+    io.observe(node);
+    return () => io.disconnect();
+  }, [history.hasMore, historyLoading, sessionId]);
 
   const stopRun = useCallback(() => {
     if (!run.jobId) return;
@@ -772,7 +966,7 @@ export function ChatPanel({
       text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
-    setQueuedSubmissions((q) => [...q, sub]);
+    setQueuedSubmissions((q) => [...q, { ...sub, queuedAt: Date.now() }]);
     setInput("");
     setAttachments([]);
     touchDraft();
@@ -947,15 +1141,21 @@ export function ChatPanel({
     () => [...recentVisibleModels, ...visibleModelGroups.flatMap((group) => group.models)],
     [recentVisibleModels, visibleModelGroups],
   );
+  useEffect(() => {
+    if (!sessionId) return;
+    const stored = loadPrefs().sessionModels[sessionId];
+    if (stored) setModel(stored);
+  }, [sessionId]);
   const selectModel = useCallback((next: ModelInfo) => {
     setModel(next.ref);
-    savePrefs({ model: next.ref });
+    savePrefs({ model: next.ref, ...(sessionId ? { sessionModels: { ...loadPrefs().sessionModels, [sessionId]: next.ref } } : {}) });
     const nextRecent = rememberRecentModel(next.ref);
     setRecentModelRefs(nextRecent);
     setModelQuery("");
     setMenu(null);
-  }, []);
+  }, [sessionId]);
   const openModelMenu = useCallback(() => {
+    void loadModels(); // always re-read provider/model config (9router updates)
     const opening = menu !== "model";
     setMenu(opening ? "model" : null);
     if (!opening) return;
@@ -1217,7 +1417,7 @@ export function ChatPanel({
         {branch && <span className="branch-chip" title="git branch (read-only)"><GitBranch size={12} />{branch}</span>}
         <span className="agent-active" title={busy ? "A turn is running" : "No turn running"}>
           <span className={`pulse-dot ${busy ? "" : "idle"}`} />
-          <span>{busy ? `Agent active · ${(models.find((m) => m.ref === model)?.model || "GLM").split("/").pop()?.toUpperCase()}` : "Idle"}</span>
+          <span>{busy ? `Agent active · ${(models.find((m) => m.ref === model)?.model || model.split("/").pop() || "agent").split("/").pop()?.toUpperCase()}` : "Idle"}</span>
         </span>
         {/* ZWUI-077: the desktop's session-level "Worked for 12m 26s" —
             completed-turn time from turn_usage plus the live turn's elapsed.
@@ -1261,6 +1461,11 @@ export function ChatPanel({
                 <span><b>Agent terminal</b><small>Commands Zcode ran in this workspace</small></span>
                 {terminalOpen && <Check size={13} className="success-text" />}
               </button>
+              <button role="menuitemcheckbox" aria-checked={shellOpen} onClick={() => setShellOpen((v) => !v)}>
+                <SquareTerminal size={15} />
+                <span><b>Project shell</b><small>Your interactive shell in this project</small></span>
+                {shellOpen && <Check size={13} className="success-text" />}
+              </button>
               <button role="menuitemcheckbox" aria-checked={exactTimes} onClick={() => setExactTimes((v) => !v)}>
                 <Clock3 size={15} />
                 <span><b>Exact times</b><small>{exactTimes ? "HH:MM bylines" : "Relative bylines (5m ago)"}</small></span>
@@ -1275,6 +1480,7 @@ export function ChatPanel({
           )}
         </div>
       </div>
+      <div className="messages-wrap">
       <div className="messages-scroll" ref={scroll}
         onClick={(e) => {
           const el = (e.target as HTMLElement).closest("[data-issue-ref]");
@@ -1288,6 +1494,7 @@ export function ChatPanel({
         const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
         stickToBottom.current = atBottom;
         setShowJumpLatest(!atBottom && el.scrollHeight > el.clientHeight + 200);
+        measureMinimap();
       }}>
         {empty && (
           <div className="empty-conversation">
@@ -1311,20 +1518,32 @@ export function ChatPanel({
         )}
 
         {!historyLoading && history.hasMore && (
-          <button className="load-older" onClick={() => void loadOlder()} disabled={loadingOlder}>
-            {loadingOlder ? <LoaderCircle size={12} className="spin" /> : <ChevronUp size={12} />}
-            <span>{loadingOlder ? "Loading…" : `Load older turns`}</span>
-          </button>
+          <>
+            <div ref={olderSentinel} className="older-sentinel" aria-hidden="true" />
+            <button className="load-older" onClick={() => void loadOlder()} disabled={loadingOlder}>
+              {loadingOlder ? <LoaderCircle size={12} className="spin" /> : <ChevronUp size={12} />}
+              <span>{loadingOlder ? "Loading older turns…" : `Load older turns`}</span>
+            </button>
+          </>
         )}
-        {!historyLoading && history.turns.map((t, i) => {
+        {!historyLoading && (() => {
+          const grouped: typeof history.turns = [];
+          for (const t of history.turns) {
+            const stepsOnly = t.role !== "user" && !t.text.trim() && !t.error;
+            const prev = grouped[grouped.length - 1] as any;
+            if (stepsOnly && prev?._stepsGroup) { prev.tools = [...(prev.tools || []), ...(t.tools || [])]; prev.timeline = [...(prev.timeline || []), ...(t.timeline || [])]; prev.reasoning = [prev.reasoning, t.reasoning].filter(Boolean).join("\n"); }
+            else grouped.push(stepsOnly ? { ...t, _stepsGroup: true } as any : t);
+          }
+          return grouped;
+        })().map((t, i) => {
           const events = t.timeline || [];
           const menuKey = t.id || `h${i}`;
           const timelineOnly = events.length > 0 && !t.text.trim() && !(t.tools || []).length && !(t.files || []).length && !t.reasoning;
           if (timelineOnly) {
-            return <div className="timeline-stack" key={t.id || `h${i}`}>{events.map((ev, j) => <TimelineRow key={j} event={ev} />)}</div>;
+            return <details className="steps-accordion" key={t.id || `h${i}`} data-minimap-turn={t.id || `h${i}`} data-minimap-role="agent" data-minimap-label={[...new Set(events.map((ev) => ev.label))].join(" · ")}><summary><ChevronRight size={12} className="steps-chevron" /><span>{[...new Set(events.map((ev) => ev.label))].join(" · ")}</span><span className="steps-count">{events.length}</span></summary><div className="timeline-stack">{events.map((ev, j) => <TimelineRow key={j} event={ev} />)}</div></details>;
           }
           return t.role === "user" ? (
-            <article className="user-message-block" key={t.id || `h${i}`}>
+            <article className="user-message-block" key={t.id || `h${i}`} data-minimap-turn={t.id || `h${i}`} data-minimap-role="user" data-minimap-label={t.text}>
               {events.length > 0 && <div className="timeline-stack">{events.map((ev, j) => <TimelineRow key={j} event={ev} />)}</div>}
               <div className="message-byline">
                 <strong>You</strong>
@@ -1363,12 +1582,10 @@ export function ChatPanel({
               )}
             </article>
           ) : (
-            <article className={`agent-message ${detailsHidden ? "details-hidden" : ""}`} key={t.id || `h${i}`}>
-              {events.length > 0 && <div className="timeline-stack">{events.map((ev, j) => <TimelineRow key={j} event={ev} />)}</div>}
+            <article className={`agent-message ${detailsHidden ? "details-hidden" : ""} ${!t.text.trim() ? "steps-only-turn" : ""}`} key={t.id || `h${i}`} data-minimap-turn={t.id || `h${i}`} data-minimap-role="agent" data-minimap-label={t.text}>
               <div className="agent-byline">
                 {/* no sender name — the brand is the app itself; the byline
                     carries only recency, tokens and the details toggle */}
-                {t.createdAt ? <Time createdAt={t.createdAt} exact={exactTimes} /> : null}
                 {t.tokens ? (
                   <button className="tk-pill" onClick={() => setTokenDialog(true)} title="Token telemetry for this session">
                     <Zap size={9} />{(t.tokens / 1000).toFixed(1)}k tk
@@ -1378,24 +1595,27 @@ export function ChatPanel({
                   {detailsHidden ? <Eye size={12} /> : <EyeOff size={12} />}<span>{detailsHidden ? "Details" : "Hide"}</span>
                 </button>
               </div>
-              {!detailsHidden && (t.reasoning || (t.tools || []).length > 0) && (
-                <details className="thinking-block history-thinking">
+              {!detailsHidden && (t.reasoning || (t.tools || []).length > 0 || events.length > 0) && (
+                <details className="thinking-block history-thinking steps-accordion">
                   <summary className="thinking-heading">
+                    <ChevronRight size={12} className="steps-chevron" />
                     <Brain size={13} />
-                    <span>
-                      {t.reasoning ? "Thinking" : "Steps"}
-                      {t.durationMs ? ` · ${formatDuration(t.durationMs)}` : ""}
-                      {(t.tools || []).length ? ` · ${(t.tools || []).length} step${(t.tools || []).length === 1 ? "" : "s"}` : ""}
+                    <span className="steps-title">
+                      {(t.tools || []).length ? [...new Set((t.tools || []).map((x) => x.name))].join(" · ") : t.reasoning ? "Thinking" : [...new Set(events.map((ev) => ev.label))].join(" · ")}
                     </span>
-                    <span className="thinking-hint">How I approached this</span>
+                    <span className="steps-meta">
+                      {t.durationMs ? formatDuration(t.durationMs) : ""}
+                      {(t.tools || []).length ? `${t.durationMs ? " · " : ""}${(t.tools || []).length} step${(t.tools || []).length === 1 ? "" : "s"}` : ""}
+                    </span>
                   </summary>
+                  {events.length > 0 && <div className="timeline-stack">{events.map((ev, j) => <TimelineRow key={j} event={ev} />)}</div>}
                   {t.reasoning && <p>{t.reasoning}</p>}
                   {/* the turn's tool calls live INSIDE the collapsible — after
                       completion only the summary row shows, like the app */}
                   {(t.tools || []).length > 0 && (
                     <div className="activity-stack">
                       {(t.tools || []).map((tool, j) => (
-                        <ToolActivity key={j} name={tool.name} status={tool.status} detail={tool.detail} />
+                        <ToolActivity key={j} name={tool.name} status={tool.status} detail={tool.detail} createdAt={tool.createdAt} />
                       ))}
                     </div>
                   )}
@@ -1405,7 +1625,7 @@ export function ChatPanel({
                 <FileCards files={t.files || []} onPreview={(f) => void previewArtifact(f)} />
               )}
               <Markdown text={t.text} issueResolver={resolveBare} />
-              {t.durationMs || t.tokens || t.error ? (
+              {t.durationMs || t.tokens || t.error || (t.text.trim() && t.createdAt) ? (
                 <div className="message-footer">
                   {/* ZWUI-063: a failed turn is a failure indicator, never a
                       success checkmark with "failed" appended */}
@@ -1420,6 +1640,7 @@ export function ChatPanel({
                       {/* the app's completion summary — duration lives in the
                           byline time and the collapsed "Thinking · Xs" row */}
                       Completed
+                      {t.createdAt ? <> · <Time createdAt={t.createdAt} exact={exactTimes} /></> : null}
                       {t.tokens ? (
                         <button className="turn-tokens" onClick={() => setTokenDialog(true)} title="Token telemetry">
                           · {(t.tokens / 1000).toFixed(1)}k tokens
@@ -1457,17 +1678,60 @@ export function ChatPanel({
         {/* instant echo of the prompt just sent — the transcript only
             commits it when the run's messages land */}
         {echoVisible && (
-          <article className="user-message-block echo" key={`echo-${run.requestId}`}>
+          <article className={`user-message-block echo ${run.phase === "submitting" ? "optimistic-send" : ""}`} key={`echo-${run.requestId}`}>
             <div className="message-byline">
               <strong>You</strong>
+              {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
+              {run.phase === "submitting" && (
+                <span className="sending-label" role="status"><LoaderCircle size={11} className="spin" />sending…</span>
+              )}
             </div>
             <div className="user-message">{run.submittedText}</div>
           </article>
         )}
 
+        {/* AskUserQuestion asked by a turn running in the desktop/CLI:
+            the question is persisted as a tool part before it is answered,
+            so show the same waiting card here. Web-started turns already
+            show the live card below — never duplicate it. */}
+        {livePermissions.inputRequests.length === 0 && (() => {
+          const pending = history.turns
+            .flatMap((t) => t.tools || [])
+            .filter((tool) => tool.name === "AskUserQuestion" && tool.questions?.length && !["completed", "error", "failed", "cancelled"].includes(tool.status));
+          const latest = pending[pending.length - 1];
+          if (!latest?.questions) return null;
+          return (
+            <article className="agent-message" key={latest.callId || "pending-question"}>
+              <div className="agent-byline">
+                <Time createdAt={latest.createdAt || Date.now()} exact={exactTimes} />
+              </div>
+              <div className="perm-stack">
+                <UserInputCard
+                  client={client}
+                  sessionId={sessionId}
+                  request={{
+                    requestId: latest.interactionId || latest.callId || "pending-question",
+                    sessionId: sessionId || "",
+                    toolCallId: latest.callId || "",
+                    toolName: "AskUserQuestion",
+                    prompt: "A question for you",
+                    questions: latest.questions,
+                    createdAt: latest.createdAt || Date.now(),
+                  }}
+                  resolution={null}
+                  onNotify={onNotify}
+                />
+              </div>
+            </article>
+          );
+        })()}
+
         {/* a turn running in the desktop/CLI: progress row, no send */}
         {externalActive && !localBusy && (
           <article className="agent-message">
+            <div className="agent-byline">
+              {externalStartedAt ? <Time createdAt={externalStartedAt} exact={exactTimes} /> : null}
+            </div>
             <div className="working-message external-working">
               <LoaderCircle size={13} className="spin" />
               <span>Working for {externalStartedAt && externalTick ? <span className="working-elapsed">{formatDuration(Math.max(1000, externalTick - externalStartedAt))}</span> : "…"}<span className="thinking-dots"><i /><i /><i /></span></span>
@@ -1480,9 +1744,10 @@ export function ChatPanel({
             above) drops its duplicated content — the persisted turn owns the
             byline, footer and details now. Failures never fold: the error and
             its retry must stay visible */ }
-        {(run.answer || run.reasoning || localBusy || run.error || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error) && (
+        {(run.answer || run.reasoning || localBusy || run.error || run.phase === "cancelled" || run.phase === "succeeded" || livePermissions.requests.length > 0 || livePermissions.inputRequests.length > 0) && (!liveFolded || run.error || run.phase === "cancelled") && (
           <article className="agent-message">
             <div className="agent-byline">
+              {run.submittedAt ? <Time createdAt={run.submittedAt} exact={exactTimes} /> : null}
               {/* no sender name — the chip carries only LIVE state:
                   the running timer, or the interrupted verdict after a stop.
                   A finished turn shows just the Completed footer summary */}
@@ -1543,21 +1808,24 @@ export function ChatPanel({
               </div>
             )}
             {!detailsHidden && localBusy && liveTools.length > 0 && (
+              <details className="steps-accordion" open>
+                <summary><ChevronRight size={12} className="steps-chevron" /><span className="steps-title">{[...new Set(liveTools.map((x) => x.name))].join(" · ")}</span><span className="steps-meta">running · {liveTools.length} step{liveTools.length === 1 ? "" : "s"}</span></summary>
               <div className="activity-stack">
                 {liveTools.map((t, i) => (
                   <ToolActivity key={i} name={t.name} status={t.status} detail={t.detail || ""} live />
                 ))}
               </div>
+              </details>
             )}
             {!localBusy && !detailsHidden && !liveFolded && (run.reasoning || liveTools.length > 0) && (
-              <details className="thinking-block history-thinking">
+              <details className="thinking-block history-thinking steps-accordion">
                 <summary className="thinking-heading">
+                  <ChevronRight size={12} className="steps-chevron" />
                   <Brain size={13} />
-                  <span>
-                    {run.reasoning ? "Thinking" : "Steps"}
-                    {liveTools.length ? ` · ${liveTools.length} step${liveTools.length === 1 ? "" : "s"}` : ""}
+                  <span className="steps-title">
+                    {liveTools.length ? [...new Set(liveTools.map((x) => x.name))].join(" · ") : "Thinking"}
                   </span>
-                  <span className="thinking-hint">How I approached this</span>
+                  <span className="steps-meta">{liveTools.length ? `${liveTools.length} step${liveTools.length === 1 ? "" : "s"}` : ""}</span>
                 </summary>
                 {run.reasoning && <p>{run.reasoning}</p>}
                 {liveTools.length > 0 && (
@@ -1616,10 +1884,32 @@ export function ChatPanel({
 
         {localBusy && (
           <div className="working-message" role="status">
-            <span>Working for {run.submittedAt ? formatDuration(Math.max(1000, (externalTick || run.submittedAt) - run.submittedAt)) : "…"}<span className="thinking-dots"><i /><i /><i /></span></span>
+            <span>Working for {run.submittedAt ? formatDuration(Math.max(1000, (externalTick || run.submittedAt) - run.submittedAt)) : "…"}{liveTokens ? <span className="working-tokens"> · {(liveTokens / 1000).toFixed(1)}k tokens</span> : null}<span className="thinking-dots"><i /><i /><i /></span></span>
           </div>
         )}
       </div>
+      {minimap.scrollable && minimap.items.length >= 3 && (
+        <div className="chat-minimap" role="scrollbar" aria-label="Chat minimap — click or drag to jump between turns" aria-orientation="vertical"
+          onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); minimapJump(e); }}
+          onPointerMove={(e) => { if (e.buttons & 1) minimapJump(e); }}>
+          {minimap.items.map((it) => (
+            <span key={it.id} className={`minimap-bar minimap-${it.role}`} title={it.label}
+              style={{ top: `${it.top}%`, height: `${it.height}%` }} />
+          ))}
+          <span className="minimap-viewport" style={{ top: `${minimap.viewTop}%`, height: `${minimap.viewHeight}%` }} />
+        </div>
+      )}
+      </div>
+
+      <Suspense fallback={null}>
+        <ProjectShellDrawer
+          open={shellOpen}
+          cwd={cwd}
+          client={client}
+          onClose={() => setShellOpen(false)}
+          onNotify={onNotify}
+        />
+      </Suspense>
 
       <Suspense fallback={null}>
         <AgentTerminalDrawer
@@ -1630,6 +1920,21 @@ export function ChatPanel({
         />
       </Suspense>
 
+      {subagents.length > 0 && (
+        <div className="subagent-strip" aria-label="Sub agents" aria-live="polite">
+          <span className="subagent-strip-label"><Bot size={12} />Agents</span>
+          {subagents.map((a) => {
+            const running = a.status === "running" || a.status === "in_progress";
+            return (
+              <span key={a.id} className={`subagent-chip ${running ? "is-running" : "is-done"}`} title={`${a.status}${a.model ? ` · ${a.model}` : ""}`}>
+                {running ? <LoaderCircle size={11} className="spin" /> : <Check size={11} />}
+                <span className="subagent-chip-label">{a.label || a.title || a.agentType || a.id}</span>
+                <span className="subagent-chip-status">{running ? "working" : a.status}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
       <div className="composer-zone">
         {localBusy && run.transportLost && (
           <div className="stream-status-banner" role="status">
@@ -1678,6 +1983,133 @@ export function ChatPanel({
           </div>
         )}
         <div className={`composer ${busy ? "composer-working" : ""}`}>
+          {failedQueue.length > 0 && (
+            <div className="queued-prompts failed-queue" role="alert" aria-label="Failed queued sends">
+              <span className="queued-prompts-label">
+                {failedQueue.length} queued message{failedQueue.length === 1 ? "" : "s"} not sent — this chat was replaced, nothing was forwarded
+              </span>
+              <div className="queued-prompts-list">
+                {failedQueue.map((f) => (
+                  <span className="queued-prompt-chip failed-prompt-card" key={f.jobId} title={f.error}>
+                    <span className="queued-prompt-text">{f.text.slice(0, 120)}{f.text.length > 120 ? "…" : ""}</span>
+                    <span className="queued-prompt-meta">{f.model || "session model"}{f.mode ? ` · ${f.mode}` : ""}</span>
+                    {(f.attachments?.length ?? 0) > 0 && (
+                      <span className="queued-prompt-meta">{f.attachments!.length} attachment{f.attachments!.length === 1 ? "" : "s"} preserved</span>
+                    )}
+                    {f.retryError && <span className="queued-prompt-meta">retry {f.retryStatus}: {f.retryError}</span>}
+                    {f.replacementSessionId && (
+                      <button type="button" className="queued-item-save"
+                        disabled={retryingFailed.has(f.jobId) || !!f.retryJobId}
+                        aria-label={`Retry failed queued message in the new chat: ${f.text.slice(0, 20)}`}
+                        onClick={() => {
+                          // Dot round5 P2: explicit retry decision, disabled
+                          // in flight; server idempotent per failed job.
+                          // 202 is acceptance, NOT delivery — the card
+                          // stays until the retry job terminally succeeds;
+                          // on terminal failure it remains for recovery.
+                          setRetryingFailed((all) => new Set(all).add(f.jobId));
+                          void client.retryFailedQueued(f.jobId, cwd).then(async (r) => {
+                            setFailedQueue((all) => all.map((x) => x.jobId === f.jobId ? { ...x, retryJobId: r.jobId, retryStatus: r.status, retryError: null } : x));
+                            for (let i = 0; i < 900; i++) {
+                              await new Promise((res) => setTimeout(res, 2000));
+                              const st = await client.job(r.jobId).catch(() => null);
+                              if (!st || !["succeeded", "failed", "cancelled", "timeout"].includes(st.status)) continue;
+                              const q = await client.sessionQueue(sessionId!).catch(() => null);
+                              if (q) setFailedQueue(q.failedQueue ?? []);
+                              else if (st.status === "succeeded") setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
+                              break;
+                            }
+                          }).catch((e: unknown) => {
+                            // Dot round6 P2: pre-accept rejection (e.g.
+                            // ATTACHMENT_MISSING) surfaces ON the card;
+                            // composer draft untouched, card retained.
+                            const msg = e instanceof Error ? e.message : "retry rejected";
+                            setFailedQueue((all) => all.map((x) => x.jobId === f.jobId ? { ...x, retryJobId: null, retryStatus: "rejected", retryError: msg } : x));
+                          })
+                            .finally(() => setRetryingFailed((all) => { const n = new Set(all); n.delete(f.jobId); return n; }));
+                        }}>{retryingFailed.has(f.jobId) || f.retryJobId ? "Retrying…" : "Retry in new chat"}</button>
+                    )}
+                    <button type="button" className="queued-item-save"
+                      aria-label={`Restore failed queued message to composer: ${f.text.slice(0, 20)}`}
+                      onClick={() => {
+                        // explicit retry decision: back into the composer,
+                        // the user chooses where/whether to resend
+                        setInput((cur) => cur.trim() ? `${cur}\n\n${f.text}` : f.text);
+                        if (f.attachments?.length) {
+                          setAttachments((cur) => [...cur, ...f.attachments!
+                            .filter((path) => !cur.some((a) => a.path === path))
+                            .map((path) => ({ name: path.split(/[\\/]/).pop() || path, path }))]);
+                        }
+                        touchDraft();
+                        setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId));
+                        void client.dismissFailedQueued(f.jobId).catch(() => {});
+                        textarea.current?.focus();
+                      }}>Restore to composer</button>
+                    <button type="button" className="queued-item-remove"
+                      aria-label={`Dismiss failed queued message: ${f.text.slice(0, 20)}`}
+                      onClick={() => {
+                        void client.dismissFailedQueued(f.jobId)
+                          .then(() => setFailedQueue((all) => all.filter((x) => x.jobId !== f.jobId)))
+                          .catch(() => {});
+                      }}>✕</button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {serverQueue.length > 0 && (
+            <div className="queued-prompts queue-panel" aria-live="polite" aria-label="Queued sends">
+              <span className="queued-prompts-label">
+                <Clock3 size={12} />
+                {serverQueue.length} queued on server — sends after the current turn
+              </span>
+              <div className="queued-prompts-list">
+                {serverQueue.map((q) => (
+                  <span className="queued-prompt-chip" key={q.jobId} title={q.text}>
+                    <Clock3 size={11} />#{q.position}
+                    {editingQueued?.jobId === q.jobId ? (
+                      <>
+                        <input
+                          className="queue-edit-input"
+                          aria-label="Edit queued text"
+                          value={editingQueued.text}
+                          autoFocus
+                          onChange={(e) => setEditingQueued({ jobId: q.jobId, text: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const text = editingQueued.text.trim();
+                              if (text) void client.editQueuedSend(q.jobId, text)
+                                .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
+                                .catch(() => setEditingQueued(null));
+                            }
+                            if (e.key === "Escape") setEditingQueued(null);
+                          }}
+                        />
+                        <button type="button" className="queued-item-save" aria-label="Save queued edit"
+                          onClick={() => {
+                            const text = editingQueued.text.trim();
+                            if (!text) return;
+                            void client.editQueuedSend(q.jobId, text)
+                              .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
+                              .catch(() => setEditingQueued(null));
+                          }}>Save</button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
+                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                        <button type="button" className="queued-item-edit" aria-label={`Edit queued send: ${q.text.slice(0, 20)}`}
+                          onClick={() => setEditingQueued({ jobId: q.jobId, text: q.text })}>✎</button>
+                      </>
+                    )}
+                    <button type="button" className="queued-item-remove" aria-label={`Cancel queued send: ${q.text.slice(0, 20)}`}
+                      onClick={() => { void client.cancelJob(q.jobId).then(() => setServerQueue((all) => all.filter((x) => x.jobId !== q.jobId))).catch(() => {}); }}>✕</button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {queuedSubmissions.length > 0 && (
             <div className="queued-prompts" aria-live="polite">
               <span className="queued-prompts-label">
@@ -1688,7 +2120,11 @@ export function ChatPanel({
                 {queuedSubmissions.map((q, idx) => (
                   <span className="queued-prompt-chip" key={q.requestId} title={q.text}>
                     <Clock3 size={11} />
-                    <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
+                    {q.queuedAt ? <Time createdAt={q.queuedAt} exact={exactTimes} /> : null}
+                    <button type="button" className="queued-prompt-text queued-prompt-edit" title="Edit this queued follow-up"
+                      onClick={() => { setQueuedSubmissions((all) => all.filter((x) => x.requestId !== q.requestId)); setInput(q.text); touchDraft(); textarea.current?.focus(); }}>
+                      {q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""} ✎
+                    </button>
                     <button
                       type="button"
                       className="queued-item-remove"
@@ -1782,37 +2218,6 @@ export function ChatPanel({
                   </div>
                 )}
               </div>
-              {reasoningMeta.levels && (
-                <div className="composer-menu-wrap">
-                  <button
-                    className="mode-picker"
-                    aria-haspopup="menu"
-                    aria-expanded={menu === "reasoning"}
-                    aria-label={`Reasoning level: ${selectedReasoningLevel || "Auto"}`}
-                    title={`Reasoning effort for ${model} — Auto uses the model default`}
-                    onClick={() => setMenu(menu === "reasoning" ? null : "reasoning")}
-                  >
-                    <BrainCircuit size={13} /><span>{selectedReasoningLevel || "Auto"}</span><ChevronDown size={11} />
-                  </button>
-                  {menu === "reasoning" && (
-                    <div className="popover mode-popover reasoning-popover" role="menu" aria-label="Reasoning level">
-                      <div className="popover-label">REASONING · {reasoningMeta.label}</div>
-                      <button role="menuitemradio" aria-checked={!selectedReasoningLevel} onClick={() => pickReasoningLevel("")}>
-                        <Sparkles size={15} />
-                        <span><b>Auto</b><small>Use the model's default effort</small></span>
-                        {!selectedReasoningLevel && <Check size={13} className="success-text" />}
-                      </button>
-                      {reasoningMeta.levels.map((level) => (
-                        <button key={level} role="menuitemradio" aria-checked={selectedReasoningLevel === level} onClick={() => pickReasoningLevel(level)}>
-                          <BrainCircuit size={15} />
-                          <span><b>{level}</b><small>{reasoningMeta.defaultLevel === level ? "Model default" : `Reasoning effort: ${level}`}</small></span>
-                          {selectedReasoningLevel === level && <Check size={13} className="success-text" />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
             <div className="composer-right">
               <div className="composer-menu-wrap">
@@ -1824,7 +2229,7 @@ export function ChatPanel({
                   title={selectedModel ? `${modelLabel(selectedModel)} · ${selectedModel.ref}` : "Choose model"}
                   onClick={openModelMenu}
                 >
-                  <Sparkles size={12} /><span>{selectedModel ? modelLabel(selectedModel) : modelsLoading ? "Loading…" : "Choose model"}</span><ChevronDown size={11} />
+                  {selectedModel ? <ModelIcon model={selectedModel} size={11} /> : <Sparkles size={12} />}<span>{selectedModel ? modelLabel(selectedModel) : modelsLoading ? "Loading…" : "Choose model"}</span><ChevronDown size={11} />
                 </button>
                 {menu === "model" && (
                   <div className="popover model-popover" role="dialog" aria-label="Select model">
@@ -1863,7 +2268,7 @@ export function ChatPanel({
                     <div className="model-picker-results" id="model-options" role="menu" aria-label="Available models">
                       {modelsLoading && !models.length && <div className="model-picker-state"><LoaderCircle size={15} className="spin" />Loading models…</div>}
                       {!modelsLoading && !modelError && !models.length && <div className="model-picker-state">No configured models found.</div>}
-                      {!modelsLoading && !pickerModels.length && models.length > 0 && <div className="model-picker-state">No models match “{modelQuery}”.<button type="button" onClick={() => setModelQuery("")}>Clear search</button></div>}
+                      {!modelsLoading && !pickerModels.length && models.length > 0 && <div className="model-picker-state">No models match “{modelQuery}”.<button type="button" onClick={() => { setModelQuery(""); modelSearchInput.current?.focus(); }}>Clear search</button></div>}
                       {recentVisibleModels.length > 0 && (
                         <div className="model-provider-group model-recent-group">
                           <div className="model-section-label">RECENT <span>{recentVisibleModels.length}</span></div>
@@ -1871,7 +2276,7 @@ export function ChatPanel({
                             const index = pickerModels.findIndex((candidate) => candidate.ref === item.ref);
                             return (
                                 <button id={modelOptionId(item.ref)} key={`recent-${item.ref}`} role="menuitemradio" aria-checked={model === item.ref} className={index === modelActiveIndex ? "is-active" : ""} onMouseEnter={() => setModelActiveIndex(index)} onClick={() => selectModel(item)}>
-                                <Sparkles size={15} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}<span className="model-row-meta">Recent</span>{model === item.ref && <Check size={13} className="success-text" />}
+                                <ModelIcon model={item} size={14} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}<span className="model-row-meta">Recent</span>{model === item.ref && <Check size={13} className="success-text" />}
                               </button>
                             );
                           })}
@@ -1879,12 +2284,12 @@ export function ChatPanel({
                       )}
                       {visibleModelGroups.map((group) => (
                         <div className="model-provider-group" key={group.key}>
-                          <div className="model-section-label"><span>{group.providerName}</span><small>{compactProviderId(group.provider)} · {group.models.length}</small></div>
+                          <div className="model-section-label"><span>{group.providerName}</span><small>{compactProviderId(group.provider) ? `${compactProviderId(group.provider)} · ` : ""}{group.models.length}</small></div>
                           {group.models.filter((item) => !recentModelRefSet.has(item.ref)).map((item) => {
                             const index = pickerModels.findIndex((candidate) => candidate.ref === item.ref);
                             return (
                               <button id={modelOptionId(item.ref)} key={item.ref} role="menuitemradio" aria-checked={model === item.ref} className={index === modelActiveIndex ? "is-active" : ""} onMouseEnter={() => setModelActiveIndex(index)} onClick={() => selectModel(item)}>
-                                <Sparkles size={15} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}{model === item.ref && <Check size={13} className="success-text" />}
+                                <ModelIcon model={item} size={14} /><span><b>{modelLabel(item)}</b><small>{compactModelRef(item.ref)}</small></span>{item.isDefault && <span className="model-default-badge">Default</span>}{model === item.ref && <Check size={13} className="success-text" />}
                               </button>
                             );
                           })}
@@ -1894,6 +2299,30 @@ export function ChatPanel({
                   </div>
                 )}
               </div>
+              {reasoningMeta.levels && (
+                <div className="composer-menu-wrap">
+                  <button
+                    className="mode-picker"
+                    aria-haspopup="menu"
+                    aria-expanded={menu === "reasoning"}
+                    aria-label={`Reasoning level: ${selectedReasoningLevel || "Auto"}`}
+                    title={`Reasoning effort for ${model} — Auto uses the model default`}
+                    onClick={() => setMenu(menu === "reasoning" ? null : "reasoning")}
+                  >
+                    <BrainCircuit size={13} /><span>{selectedReasoningLevel || "Auto"}</span><ChevronDown size={11} />
+                  </button>
+                  {menu === "reasoning" && (
+                    <div className="popover mode-popover reasoning-popover" role="menu" aria-label="Reasoning level">
+                      <div className="popover-label">THINKING · {selectedReasoningLevel || reasoningMeta.defaultLevel || "Auto"}</div>
+                      <input type="range" className="thinking-slider" min={0} max={reasoningMeta.levels.length - 1} step={1}
+                        value={Math.max(0, reasoningMeta.levels.indexOf(selectedReasoningLevel || reasoningMeta.defaultLevel || reasoningMeta.levels[0]))}
+                        onChange={(e) => pickReasoningLevel((reasoningMeta.levels as string[])[Number(e.target.value)])}
+                        aria-label="Thinking level slider" />
+                      <div className="thinking-scale">{reasoningMeta.levels.map((l) => <span key={l} className={(selectedReasoningLevel || reasoningMeta.defaultLevel) === l ? "active" : ""}>{l}</span>)}</div>
+                    </div>
+                  )}
+                </div>
+              )}
               {/* ONE morphing primary action, like the desktop: Send when
                   idle; once the job is accepted it becomes Stop (a spinner
                   alone only while the POST is still in flight) */}
@@ -1909,7 +2338,7 @@ export function ChatPanel({
                   className="steer-button"
                   title="Steer — interrupt the current turn and send this message now"
                   onClick={steer}
-                ><Zap size={14} /></IconButton>
+                ><Zap size={14} /><span className="steer-label">Steer</span></IconButton>
               )}
               <button
                 className={`send-button ${busy && run.jobId && !input.trim() && !attachments.length ? "stop" : ""}`}
@@ -1928,6 +2357,11 @@ export function ChatPanel({
                   : busy && !run.jobId
                     ? <LoaderCircle size={16} className="spin" />
                     : <ArrowUp size={17} strokeWidth={2.2} />}
+                {(serverQueue.length + queuedSubmissions.length) > 0 && (
+                  <span className="send-queue-badge" aria-label={`${serverQueue.length + queuedSubmissions.length} queued`}>
+                    {serverQueue.length + queuedSubmissions.length}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -1943,6 +2377,7 @@ export function ChatPanel({
         type="file"
         multiple
         aria-label="Attach files"
+        accept="image/*,.pdf,.txt,.md,.json,.csv,.log"
         className="visually-hidden"
         onChange={async (e) => {
           if (e.target.files?.length) await attachFiles(e.target.files);
@@ -1970,36 +2405,91 @@ export function ChatPanel({
 
 // byline time — exact HH:MM by default (with a short date for older
 // messages), relative ("5m") when the Exact times toggle is off
+/** Correct company/model brand mark, small (14px picker, 11px button). */
+function ModelIcon({ model, size = 14 }: { model: { model: string; displayName?: string; provider: string; providerName: string; ref: string }; size?: number }) {
+  const family = modelFamily(model as never);
+  const path = MODEL_ICON_PATHS[family.id];
+  if (path) {
+    return (
+      <span className="model-icon" data-family={family.id} title={family.label} style={{ color: family.color }}>
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true"><path d={path} /></svg>
+      </span>
+    );
+  }
+  const Icon = family.id === "arena" ? Swords : Bot;
+  return (
+    <span className="model-icon" data-family={family.id} title={family.label} style={{ color: family.color }}>
+      <Icon size={size} strokeWidth={2} />
+    </span>
+  );
+}
+
 function Time({ createdAt, exact }: { createdAt: number; exact: boolean }) {
   const d = new Date(createdAt);
   const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   const label = exact
     ? (new Date().toDateString() === d.toDateString() ? hhmm : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${hhmm}`)
     : relativeTime(createdAt);
-  return <time title={d.toLocaleString()}>{label}</time>;
+  return <time className="bubble-time" dateTime={d.toISOString()} title={d.toLocaleString()}>{label}</time>;
 }
 
 
 // Reference-pattern collapsible tool evidence (activity-stack classes).
-function ToolActivity({ name, status, detail, live = false }: { name: string; status: string; detail?: string; live?: boolean }) {
+function ToolActivity({ name, status, detail, live = false, createdAt }: { name: string; status: string; detail?: string; live?: boolean; createdAt?: number | null }) {
   const [openItem, setOpenItem] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
   const done = status === "completed" || status === "succeeded";
   // desktop-style collapsed row: the tool plus a one-line preview of what it
   // touched (command, file, URL); the full detail still expands. MCP tools
   // shorten to their server.tool form (mcp__node_repl__js → node_repl.js).
   const label = name.startsWith("mcp__") ? name.split("__").slice(1).join(".") : name;
-  const summary = detail?.split("\n").map((l) => l.trim()).find((l) => l.length > 0)?.slice(0, 90) ?? "";
+  // Codex/Claude-Code-style row: icon + past-tense verb + target preview
+  const verb = ({ Read: "Read", View: "Read", Edit: "Edited", Write: "Wrote", Bash: "Ran", Grep: "Searched", Search: "Searched", Glob: "Found files", WebFetch: "Fetched", WebSearch: "Searched web", Task: "Agent", Agent: "Agent", TodoWrite: "Updated plan", NotebookEdit: "Edited notebook" } as Record<string, string>)[label] || label;
+  const ToolIcon = label === "Bash" ? Terminal : label === "Read" || label === "View" ? Eye : label === "Edit" || label === "Write" || label === "NotebookEdit" ? SquarePen : label === "Grep" || label === "Search" ? Search : label === "Glob" ? FolderClosed : label === "WebFetch" || label === "WebSearch" ? Globe : label === "Task" || label === "Agent" || label === "Skill" ? Sparkles : Wrench;
+  const summary = toolDetailSummary(detail);
+  const parsedDetail = parseToolDetail(detail);
   return (
     <div className={`activity-item ${openItem ? "is-open" : ""}`}>
       <button className="activity-trigger" onClick={() => setOpenItem(!openItem)} aria-expanded={openItem} title={summary || name}>
         <ChevronRight size={12} className="activity-chevron" />
-        {name === "Bash" ? <Terminal size={14} /> : <Wrench size={14} />}
-        <span>{label}</span>
+        <ToolIcon size={13} className="activity-icon" />
+        <span className="activity-verb">{verb}</span>
         {summary && <span className="activity-summary">{summary}</span>}
-        <small>{live && !done ? "running" : status}</small>
-        {done && <Check size={13} className="success-text" />}
+        {live && !done ? <small className="activity-state">running</small> : !done && status ? <small className="activity-state">{status}</small> : null}
+        {createdAt ? <Time createdAt={createdAt} exact /> : null}
+        {done && <Check size={12} className="success-text" />}
       </button>
-      {openItem && detail && <div className="activity-content"><pre className="diff-content"><code>{detail}</code></pre></div>}
+      {openItem && (
+        <div className="activity-content">
+          {parsedDetail !== null && (
+            <div className="activity-detail-head">
+              <span>{showRaw ? "Raw JSON" : "Details"}</span>
+              <button
+                type="button"
+                className={`activity-raw-toggle ${showRaw ? "is-active" : ""}`}
+                onClick={() => setShowRaw((value) => !value)}
+                aria-pressed={showRaw}
+                aria-label={showRaw ? "Show friendly details" : "Show raw JSON"}
+                title={showRaw ? "Show friendly details" : "Show raw JSON"}
+              >
+                <Braces size={13} />
+              </button>
+            </div>
+          )}
+          {parsedDetail !== null && !showRaw ? (
+            <dl className="friendly-tool-detail">
+              {friendlyToolRows(parsedDetail).map((row, index) => (
+                <div className="friendly-tool-row" key={`${row.label}-${index}`} style={{ paddingLeft: row.depth * 14 }}>
+                  <dt>{row.label}</dt>
+                  {row.value && <dd>{row.value}</dd>}
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <pre className="diff-content"><code>{detail || `${label} · ${status}`}</code></pre>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -27,8 +27,8 @@ process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-b
 // the fake re-reads this file per turn, letting tests flip behavior mid-run
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
 
-const { JobManager, config } = await import("../server/zcode.js");
-const { translateLegacyProviders, resolveBuiltinProviderPath } = await import("../server/agent-host.mjs");
+const { JobManager, config, retryTargetDirectory } = await import("../server/zcode.js");
+const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError } = await import("../server/agent-host.mjs");
 const { ProtocolClient } = await import("../server/protocol-client.mjs");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -695,4 +695,506 @@ test("agent engine: stopping a turn sweeps its held permissions", async () => {
   } finally {
     await disposeManager(mgr);
   }
+});
+
+// Dot round1 P2: user-input resolution is bound to the exact
+// sessionId+requestId pair — a mismatched answer settles NOTHING.
+test("user input: mismatched sessionId is rejected and settles nothing (two stub sessions)", async () => {
+  const host = Object.create(AgentHost.prototype);
+  host.listeners = new Set();
+  host.pendingUserInputs = new Map();
+  host.pendingPermissions = new Map();
+  const settled = [];
+  for (const [requestId, sessionId] of [["req_a", "sess_A"], ["req_b", "sess_B"]]) {
+    host.pendingUserInputs.set(requestId, {
+      sessionId, timer: null, createdAt: Date.now(),
+      resolve: (r) => settled.push([requestId, r.action]),
+    });
+  }
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map([["stub", host]]) };
+  // answer addressed to sess_B but naming sess_A's request → 409, no settle
+  await assert.rejects(
+    () => mgr.resolveUserInput({ sessionId: "sess_B", requestId: "req_a", action: "accept", answers: { Q: "x" } }),
+    (e) => e.status === 409 && e.code === "USER_INPUT_SESSION_MISMATCH",
+  );
+  assert.equal(host.pendingUserInputs.size, 2, "both questions still pending after mismatch");
+  assert.deepEqual(settled, []);
+  // the correctly-addressed answer still works afterwards
+  const ok = await mgr.resolveUserInput({ sessionId: "sess_A", requestId: "req_a", action: "accept", answers: { Q: "x" } });
+  assert.equal(ok.action, "accept");
+  assert.deepEqual(settled, [["req_a", "accept"]]);
+  assert.equal(host.pendingUserInputs.has("req_b"), true, "the other session's question is untouched");
+});
+
+// Dot round1 P2: session-not-found is a STRUCTURED verdict only; message
+// text ("not found" / "expired") never reroutes into a fresh session, and
+// even a structured missing session needs explicit confirmation.
+test("ensureSession: structured session-not-found only, explicit confirm required", async () => {
+  assert.equal(isSessionNotFoundError({ code: "SESSION_NOT_FOUND", message: "gone" }), true);
+  assert.equal(isSessionNotFoundError({ code: -32000, message: "file not found; token expired" }), false);
+  assert.equal(isSessionNotFoundError({ message: "unknown session" }), false);
+
+  const mkHost = (resumeError) => {
+    const host = Object.create(AgentHost.prototype);
+    host.cwd = ROOT; host.sessions = new Map(); host.modelLevels = new Map();
+    host.listeners = new Set(); host.log = () => {};
+    host.calls = [];
+    host.client = { request: async (method) => {
+      host.calls.push(method);
+      if (method === "session/resume") throw resumeError;
+      if (method === "session/create") return { sessionId: "sess_new" };
+      return {};
+    } };
+    return host;
+  };
+
+  // unrelated failure whose MESSAGE says not-found/expired → RESUME_FAILED,
+  // and session/create is never attempted
+  const unrelated = mkHost(Object.assign(new Error("config file not found; auth token expired"), { code: -32000 }));
+  await assert.rejects(
+    () => unrelated.ensureSession({ resumeId: "sess_old", mode: "plan" }),
+    (e) => e.code === "RESUME_FAILED",
+  );
+  assert.equal(unrelated.calls.includes("session/create"), false);
+
+  // structured missing session WITHOUT explicit confirmation → held
+  const missing = mkHost(Object.assign(new Error("gone"), { code: "SESSION_NOT_FOUND" }));
+  await assert.rejects(
+    () => missing.ensureSession({ resumeId: "sess_old", mode: "plan" }),
+    (e) => e.code === "SESSION_NOT_FOUND_CONFIRM_REQUIRED",
+  );
+  assert.equal(missing.calls.includes("session/create"), false);
+
+  // structured missing + explicit confirmation → fresh session, honestly
+  const confirmed = mkHost(Object.assign(new Error("gone"), { code: "SESSION_NOT_FOUND" }));
+  const r = await confirmed.ensureSession({ resumeId: "sess_old", mode: "plan", confirmNewSession: true });
+  assert.equal(r.sessionId, "sess_new");
+  assert.equal(r.resumed, false);
+});
+
+// Dot round2 P2: held answers bind to the exact session+request pair on
+// BOTH paths — direct permission answers and the desktop-recovery
+// user-input path reject a mismatch with no state change.
+test("held answers: permission mismatch and recovered user-input mismatch settle nothing", async () => {
+  const mkHost = () => {
+    const host = Object.create(AgentHost.prototype);
+    host.listeners = new Set();
+    host.pendingUserInputs = new Map();
+    host.pendingPermissions = new Map();
+    return host;
+  };
+
+  // direct permission path
+  const host = mkHost();
+  const settled = [];
+  host.pendingPermissions.set("perm_a", {
+    sessionId: "sess_A", timer: null, createdAt: Date.now(),
+    params: { options: [{ optionId: "allowOnce", response: { decision: "allow" } }] },
+    resolve: (r) => settled.push(r.decision),
+  });
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map([["stub", host]]) };
+  await assert.rejects(
+    () => mgr.resolvePermission({ sessionId: "sess_B", requestId: "perm_a", optionId: "allowOnce" }),
+    (e) => e.status === 409 && e.code === "PERMISSION_SESSION_MISMATCH",
+  );
+  assert.equal(host.pendingPermissions.size, 1, "permission still pending after mismatch");
+  assert.deepEqual(settled, []);
+  const ok = await mgr.resolvePermission({ sessionId: "sess_A", requestId: "perm_a", optionId: "allowOnce" });
+  assert.equal(ok.decision, "allow");
+  assert.deepEqual(settled, ["allow"]);
+
+  // recovered user-input path: the question only appears on the host
+  // acquired for recovery, addressed to a DIFFERENT session
+  const recovered = mkHost();
+  const settled2 = [];
+  recovered.pendingUserInputs.set("req_x", {
+    sessionId: "sess_OTHER", timer: null, createdAt: Date.now(),
+    resolve: (r) => settled2.push(r.action),
+  });
+  recovered.ensureSession = async () => ({ sessionId: "sess_B", resumed: true });
+  const mgr2 = newManager();
+  mgr2.agentHosts = { hosts: new Map(), acquire: async () => recovered };
+  await assert.rejects(
+    () => mgr2.resolveUserInput({ sessionId: "sess_B", requestId: "req_x", action: "accept", answers: { Q: "x" }, cwd: ROOT }),
+    (e) => e.status === 409 && e.code === "USER_INPUT_SESSION_MISMATCH",
+  );
+  assert.equal(recovered.pendingUserInputs.size, 1, "recovered question still pending after mismatch");
+  assert.deepEqual(settled2, []);
+
+  // structured verdicts: numeric wire code qualifies, message text never
+  assert.equal(isSessionNotFoundError({ code: -32001, message: "unknown session sess_x" }), true);
+  assert.equal(isSessionNotFoundError({ code: -32000, message: "dependency not found; session expired" }), false);
+  assert.equal(isSessionNotFoundError({ data: { code: "session_not_found" }, message: "x" }), true);
+});
+
+// Dot round3 P2: a consented follow-up replaces the missing session while
+// a second send is already queued under the OLD id. The queued send must
+// settle visibly (never forwarded without its own consent, never left
+// queued); with its own consent it dispatches and creates its OWN chat.
+test("replacement: queued old-owner send settles visibly; consented one dispatches own", async () => {
+  const mkStubMgr = () => {
+    const host = {
+      listeners: new Set(), sessions: new Map(),
+      pendingPermissions: new Map(), pendingUserInputs: new Map(),
+      sent: [], ensureResolvers: [], ensureCalls: [],
+      ensureSession(opts) {
+        host.ensureCalls.push(opts);
+        return new Promise((res) => host.ensureResolvers.push(res));
+      },
+      async send(sessionId, text) { host.sent.push([sessionId, text]); },
+      levelFor: () => null,
+      refreshLevels: async () => null,
+      stop: async () => {},
+      sweepInteractions: () => {},
+      setMode: async () => {},
+    };
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    return { mgr, host };
+  };
+  const completeTurn = (host, sessionId) => {
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId, type: "turn.completed", payload: {} } });
+    }
+  };
+
+  // unconsented queued send: settled failed, not forwarded, queue empty
+  {
+    const { mgr, host } = mkStubMgr();
+    const { job: j1 } = mgr.start({ text: "first consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    await waitFor(() => host.ensureCalls.length === 1, 5000, "ensure in flight");
+    const { job: j2, queued } = mgr.start({ text: "second queued", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan" });
+    assert.equal(queued, true);
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 1);
+    host.ensureResolvers[0]({ sessionId: "sess_new", resumed: false });
+    await waitFor(() => j2.status === "failed", 5000, "queued send settled");
+    assert.match(j2.error, /not forwarded/);
+    assert.equal(j2.lines.at(-1)?.code, "SESSION_REPLACED", "visible terminal done event");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0, "old-owner queue drained");
+    assert.deepEqual(host.sent, [["sess_new", "first consented"]], "second send never forwarded");
+    // Dot round4 P2: the unsent prompt survives as a visible failed card
+    // for viewers of the OLD session (refresh/late-join included), and the
+    // realtime job.done carries text/error/replacement for live viewers
+    const cards = mgr.failedForSession("sess_old_missing");
+    assert.equal(cards.length, 1, "failed prompt card preserved");
+    assert.equal(cards[0].jobId, j2.id);
+    assert.equal(cards[0].text, "second queued");
+    assert.equal(cards[0].code, "SESSION_REPLACED");
+    assert.equal(cards[0].replacementSessionId, "sess_new");
+    assert.match(cards[0].error, /not forwarded/);
+    const doneEv = mgr.realtime.buffer.find((e) => e.type === "job.done" && e.jobId === j2.id);
+    assert.equal(doneEv?.code, "SESSION_REPLACED");
+    assert.equal(doneEv?.text, "second queued", "live viewer gets the prompt text");
+    assert.equal(doneEv?.replacementSessionId, "sess_new");
+    assert.match(doneEv?.error || "", /not forwarded/);
+    const queueEv = mgr.realtime.buffer.filter((e) => e.type === "queue.changed" && e.sessionId === "sess_old_missing").at(-1);
+    assert.equal(queueEv?.failedQueue?.length, 1, "queue snapshot carries the failed card");
+    // explicit user decision clears the card for every viewer
+    assert.equal(mgr.dismissFailedQueued(j2.id), true);
+    assert.equal(mgr.failedForSession("sess_old_missing").length, 0);
+    assert.equal(mgr.dismissFailedQueued(j2.id), false, "second dismiss is a no-op");
+    completeTurn(host, "sess_new");
+    await waitFor(() => j1.status === "succeeded", 5000, "first job completes");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0);
+    assert.equal(j2.status, "failed");
+  }
+
+  // consented queued send: stays queued, then dispatches under its OWN
+  // authorization and creates its own replacement chat
+  {
+    const { mgr, host } = mkStubMgr();
+    const { job: j1 } = mgr.start({ text: "first consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    await waitFor(() => host.ensureCalls.length === 1, 5000, "ensure in flight");
+    const { job: j2, queued } = mgr.start({ text: "second consented", sessionId: "sess_old_missing", cwd: ROOT, mode: "plan", confirmNewSession: true });
+    assert.equal(queued, true);
+    host.ensureResolvers[0]({ sessionId: "sess_new1", resumed: false });
+    await waitFor(() => host.sent.length === 1, 5000, "first sent");
+    assert.equal(j2.status, "queued", "own-consent entry survives replacement");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 1);
+    completeTurn(host, "sess_new1");
+    await waitFor(() => host.ensureCalls.length === 2, 5000, "queued dispatched on completion");
+    assert.equal(host.ensureCalls[1].confirmNewSession, true);
+    host.ensureResolvers[1]({ sessionId: "sess_new2", resumed: false });
+    await waitFor(() => host.sent.length === 2, 5000, "second sent to its own chat");
+    assert.deepEqual(host.sent[1], ["sess_new2", "second consented"]);
+    completeTurn(host, "sess_new2");
+    await waitFor(() => j2.status === "succeeded", 5000, "second completes");
+    assert.equal(mgr.queueForSession("sess_old_missing").length, 0);
+  }
+});
+
+// Dot round3 P2: replacement consent is bound to the idempotency
+// fingerprint — same key + changed consent conflicts on BOTH lookup paths;
+// an authorized retry under a NEW key starts a fresh job.
+test("idempotency: changed confirmNewSession conflicts, new-key retry starts", async () => {
+  const host = {
+    listeners: new Set(), sessions: new Map(),
+    pendingPermissions: new Map(), pendingUserInputs: new Map(),
+    ensureSession: async ({ resumeId }) => ({ sessionId: resumeId, resumed: true }),
+    send: async () => {},
+    levelFor: () => null, refreshLevels: async () => null,
+    stop: async () => {}, sweepInteractions: () => {}, setMode: async () => {},
+  };
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+  const payload = { text: "held send", sessionId: "sess_held", cwd: ROOT, mode: "plan" };
+  const { job: j1 } = mgr.start({ ...payload, requestId: "consent-key-1", confirmNewSession: false });
+  await sleep(50);
+  // lookup path (index.js) and start path both reject changed consent
+  assert.throws(
+    () => mgr.findByIdempotencyKey("consent-key-1", { ...payload, confirmNewSession: true }),
+    (e) => e.status === 409 && e.code === "IDEMPOTENCY_CONFLICT",
+  );
+  assert.throws(
+    () => mgr.start({ ...payload, requestId: "consent-key-1", confirmNewSession: true }),
+    (e) => e.status === 409 && e.code === "IDEMPOTENCY_CONFLICT",
+  );
+  // identical payload (consent omitted == false) still replays
+  assert.equal(mgr.findByIdempotencyKey("consent-key-1", payload).id, j1.id);
+  for (const fn of [...host.listeners]) {
+    fn({ method: "session/event", params: { sessionId: "sess_held", type: "turn.completed", payload: {} } });
+  }
+  await waitFor(() => j1.status === "succeeded", 5000, "first completes");
+  // authorized retry under a new key starts a different job
+  const { job: j2, replayed } = mgr.start({ ...payload, requestId: "consent-key-2", confirmNewSession: true });
+  assert.equal(replayed, false);
+  assert.notEqual(j2.id, j1.id);
+  await sleep(50);
+  for (const fn of [...host.listeners]) {
+    fn({ method: "session/event", params: { sessionId: "sess_held", type: "turn.completed", payload: {} } });
+  }
+  await waitFor(() => j2.status === "succeeded", 5000, "retry completes");
+});
+
+// Dot round4 P2: resumed-session mode reconcile uses the ACTUAL runtime
+// mode. A Plan follow-up on an existing Build session must apply setMode
+// BEFORE the turn; a rejected transition fails before send (never sends
+// with the prior mode's behavior). Fake host = real AgentHost over a stub
+// protocol client, so ensureSession/setMode/send are the production paths.
+test("mode reconcile: Plan applied before turn on Build session; rejected setMode sends nothing", async () => {
+  const mkHost = ({ setModeError = null, reportedMode = "build" } = {}) => {
+    const host = Object.create(AgentHost.prototype);
+    host.cwd = ROOT; host.sessions = new Map(); host.modelLevels = new Map();
+    host.listeners = new Set(); host.log = () => {};
+    host.pendingPermissions = new Map(); host.pendingUserInputs = new Map();
+    host.frames = [];
+    host.client = { request: async (method, params) => {
+      host.frames.push([method, params]);
+      if (method === "session/resume") {
+        return { sessionId: params.sessionId, projection: { mode: reportedMode, model: { available: [] } } };
+      }
+      if (method === "session/read") {
+        return { sessionId: params.sessionId, projection: { mode: reportedMode, model: { available: [] } } };
+      }
+      if (method === "session/setMode" && setModeError) throw setModeError;
+      return {};
+    } };
+    return host;
+  };
+
+  // Plan follow-up on a Build session: setMode(plan) precedes session/send
+  {
+    const host = mkHost();
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_build", cwd: ROOT, mode: "plan" });
+    await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send after setMode");
+    const methods = host.frames.map(([m]) => m);
+    assert.ok(methods.indexOf("session/setMode") !== -1, "setMode was applied");
+    assert.ok(methods.indexOf("session/setMode") < methods.indexOf("session/send"), "setMode before the turn");
+    assert.equal(host.frames.find(([m]) => m === "session/setMode")[1].mode, "plan");
+    assert.equal(host.sessions.get("sess_build")?.mode, "plan", "cache holds confirmed mode");
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId: "sess_build", type: "turn.completed", payload: {} } });
+    }
+    await waitFor(() => job.status === "succeeded", 5000, "plan turn completes");
+  }
+
+  // rejected transition: job fails visibly, session/send never happens
+  {
+    const host = mkHost({ setModeError: new Error("mode locked") });
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_build", cwd: ROOT, mode: "plan" });
+    await waitFor(() => job.status === "failed", 5000, "job fails before send");
+    assert.match(job.error, /Could not switch session to plan mode/);
+    assert.match(job.error, /NOT sent/);
+    assert.equal(host.frames.some(([m]) => m === "session/send"), false, "no send on rejected transition");
+    assert.equal(host.sessions.get("sess_build")?.mode, null, "cache invalidated after rejection");
+  }
+
+  // unknown actual mode (wire reports none, no prior cache): still applies
+  {
+    const host = mkHost({ reportedMode: undefined });
+    const mgr = newManager();
+    mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+    const { job } = mgr.start({ text: "plan please", sessionId: "sess_unknown_mode", cwd: ROOT, mode: "plan" });
+    await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send after confirming mode");
+    assert.ok(host.frames.some(([m, p]) => m === "session/setMode" && p.mode === "plan"),
+      "unknown mode forces explicit setMode");
+    for (const fn of [...host.listeners]) {
+      fn({ method: "session/event", params: { sessionId: "sess_unknown_mode", type: "turn.completed", payload: {} } });
+    }
+    await waitFor(() => job.status === "succeeded", 5000, "turn completes");
+  }
+});
+
+// Dot round5 P2 (exception beyond cap): stale cached mode must not skip
+// setMode when resume/read report no mode; failed-card retry is
+// idempotent per failed job, preserves attachments, and the card is
+// retained when the accepted retry terminally fails.
+test("round5: cache-filled unknown mode forces setMode; retry idempotent + card retained on failure", async () => {
+  // cache says plan, wire reports NOTHING, request is plan: a stale-cache
+  // implementation would skip setMode — production must confirm fresh.
+  const host = Object.create(AgentHost.prototype);
+  host.cwd = ROOT; host.sessions = new Map([["sess_stale", { mode: "plan" }]]);
+  host.modelLevels = new Map(); host.listeners = new Set(); host.log = () => {};
+  host.pendingPermissions = new Map(); host.pendingUserInputs = new Map(); host.frames = [];
+  host.client = { request: async (method, params) => {
+    host.frames.push([method, params]);
+    if (method === "session/resume" || method === "session/read") return { sessionId: params.sessionId, projection: { model: { available: [] } } };
+    return {};
+  } };
+  const mgr = newManager();
+  mgr.agentHosts = { hosts: new Map(), acquire: async () => host, shutdownAll: async () => {} };
+  const { job } = mgr.start({ text: "plan again", sessionId: "sess_stale", cwd: ROOT, mode: "plan" });
+  await waitFor(() => host.frames.some(([m]) => m === "session/send"), 5000, "send");
+  assert.ok(host.frames.some(([m, p]) => m === "session/setMode" && p.mode === "plan"),
+    "unknown actual mode forces fresh setMode despite plan cache");
+  for (const fn of [...host.listeners]) fn({ method: "session/event", params: { sessionId: "sess_stale", type: "turn.completed", payload: {} } });
+  await waitFor(() => job.status === "succeeded", 5000, "turn completes");
+
+  // failed card with attachments, via real replacement settle
+  const stub = {
+    listeners: new Set(), sessions: new Map(), pendingPermissions: new Map(), pendingUserInputs: new Map(),
+    sent: [], ensureResolvers: [], ensureCalls: [],
+    ensureSession(opts) { stub.ensureCalls.push(opts); return new Promise((res) => stub.ensureResolvers.push(res)); },
+    async send(sid, text) { stub.sent.push([sid, text]); },
+    levelFor: () => null, refreshLevels: async () => null, stop: async () => {},
+    sweepInteractions: () => {}, setMode: async () => {},
+  };
+  const mgr2 = newManager();
+  mgr2.agentHosts = { hosts: new Map(), acquire: async () => stub, shutdownAll: async () => {} };
+  const att = [join(home, "uploads", "probe.png")];
+  const { job: j1 } = mgr2.start({ text: "first", sessionId: "sess_old_r5", cwd: ROOT, mode: "plan", confirmNewSession: true });
+  await waitFor(() => stub.ensureCalls.length === 1, 5000, "ensure");
+  const { job: j2, queued } = mgr2.start({ text: "with file", sessionId: "sess_old_r5", cwd: ROOT, mode: "plan", attachments: att });
+  assert.equal(queued, true);
+  stub.ensureResolvers[0]({ sessionId: "sess_new_r5", resumed: false });
+  await waitFor(() => j2.status === "failed", 5000, "settled");
+  const cards = mgr2.failedForSession("sess_old_r5");
+  assert.deepEqual(cards[0].attachments, att, "card preserves authorized attachment refs");
+  for (const fn of [...stub.listeners]) fn({ method: "session/event", params: { sessionId: "sess_new_r5", type: "turn.completed", payload: {} } });
+  await waitFor(() => j1.status === "succeeded", 5000, "first completes");
+
+  // retry twice (two viewers): SAME job, attachments carried, card kept
+  // (attachments route to prompt engine; cancel it to force terminal fail path via timeout-free settle)
+  const r1 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  const r2 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  assert.equal(r2.job.id, r1.job.id, "second viewer replays same retry job");
+  assert.equal(r2.replayed, true);
+  assert.deepEqual(r1.job.attachments, att, "retry job carries attachments");
+  assert.equal(mgr2.failedForSession("sess_old_r5").length, 1, "card retained while retry in flight");
+  assert.equal(mgr2.failedForSession("sess_old_r5")[0].retryJobId, r1.job.id);
+  // accepted-then-failed: terminal failure retains/recovery card
+  r1.job.error = "boom after accept"; r1.job.setStatus("failed");
+  const kept = mgr2.failedForSession("sess_old_r5");
+  assert.equal(kept.length, 1, "card retained after retry terminal failure");
+  assert.equal(kept[0].retryJobId, null);
+  assert.equal(kept[0].retryStatus, "failed");
+  assert.match(kept[0].retryError, /boom/);
+  // retry again = new attempt/job; success clears card
+  const r3 = mgr2.retryFailedQueued(j2.id, { cwd: ROOT });
+  assert.notEqual(r3.job.id, r1.job.id, "post-failure retry is a new attempt");
+  r3.job.setStatus("succeeded");
+  assert.equal(mgr2.failedForSession("sess_old_r5").length, 0, "succeeded retry clears card");
+});
+
+// Dot round6 P2: pre-accept retry rejection recorded on card, retained,
+// no retry job identity; retry cwd binding is server-side (index.js).
+test("round6: noteFailedCardRejection surfaces error, card retained, no job", async () => {
+  const mgr = newManager();
+  mgr.failedQueued.set("sess_old_r6", [{ jobId: "job-r6", sessionId: "sess_old_r6", replacementSessionId: "sess_new_r6", text: "x", attachments: ["/gone.png"], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 }]);
+  const kept = mgr.noteFailedCardRejection("job-r6", "rejected", "attachment no longer available — reattach the file(s) and resend");
+  assert.equal(kept.retryStatus, "rejected");
+  assert.match(kept.retryError, /reattach/);
+  assert.equal(kept.retryJobId, null, "no job started pre-accept");
+  assert.equal(mgr.failedForSession("sess_old_r6").length, 1, "card retained");
+  assert.equal(mgr.noteFailedCardRejection("nope", "rejected", "x"), null);
+});
+
+// Dot round7 P2s: (1) retry target fail-closed — missing row / store
+// error / no directory reject, never card.cwd fallback, no job;
+// (2) second viewer's rejection preserves active retryJobId, replay
+// resolves first, exactly one dispatch.
+test("round7: retry target fail-closed + active retry preserved on rejection", async () => {
+  const card = { jobId: "job-r7", sessionId: "sess_old_r7", replacementSessionId: "sess_new_r7", text: "x", attachments: [], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 };
+  for (const store of [{ get: () => null }, { get: () => { throw new Error("db boom"); } }, { get: () => ({}) }]) {
+    assert.throws(() => retryTargetDirectory(card, store, [ROOT]), (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409);
+  }
+  assert.throws(() => retryTargetDirectory({ ...card, replacementSessionId: null }, { get: () => ({ directory: ROOT }) }, [ROOT]), /unavailable/);
+  const { realpathSync } = await import("node:fs");
+  assert.equal(retryTargetDirectory(card, { get: () => ({ directory: ROOT }) }, [ROOT]), realpathSync(ROOT));
+
+  const mgr = newManager();
+  const activeJob = { id: "retry-active-r7", sessionId: "sess_new_r7", status: "running" };
+  mgr.jobs.set(activeJob.id, activeJob);
+  mgr.failedQueued.set("sess_old_r7", [{ ...card, retryJobId: activeJob.id, retryStatus: "running", retryAttempt: 1 }]);
+  const before = mgr.jobs.size;
+  const kept = mgr.noteFailedCardRejection("job-r7", "rejected", "attachment no longer available");
+  assert.equal(kept.retryJobId, activeJob.id, "active attempt not cleared by second viewer");
+  assert.equal(kept.retryStatus, "running", "active status preserved");
+  const replay = mgr.activeRetryFor("job-r7");
+  assert.equal(replay.job.id, activeJob.id, "replay resolves active attempt first");
+  const again = mgr.retryFailedQueued("job-r7", { cwd: ROOT });
+  assert.equal(again.job.id, activeJob.id, "valid click while running replays same job");
+  assert.equal(again.replayed, true);
+  assert.equal(mgr.jobs.size, before, "exactly one dispatch — no duplicate job");
+  assert.equal(mgr.failedForSession("sess_old_r7")[0].retryJobId, activeJob.id, "original attempt remains linked");
+});
+
+// Dot round8 P2: stored replacement directory must validate as-is —
+// non-blank, absolute, existing, canonical inside allowed roots, no
+// remapping of an outside path into the workspace. Rejection retains
+// the card and starts no job (handler records the rejection; the
+// HTTP handler negative is in tests/server.test.mjs).
+test("round8: stored retry directory outside roots / blank / missing rejects, card retained, no job", async () => {
+  const { realpathSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const card = { jobId: "job-r8", sessionId: "sess_old_r8", replacementSessionId: "sess_new_r8", text: "x", attachments: [], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 };
+  const roots = [join(ROOT, "server")]; // allowed root is a subdir; ROOT itself is outside it
+  for (const directory of ["/etc", ROOT, "   ", "", "relative/path", join(ROOT, "server", "does-not-exist-r8"), join(ROOT, "server", "zcode.js")]) {
+    assert.throws(
+      () => retryTargetDirectory(card, { get: () => ({ directory }) }, roots),
+      (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409,
+      `stored directory ${JSON.stringify(directory)} must reject`,
+    );
+  }
+  // symlink inside roots pointing outside must reject (canonical check)
+  const link = join(ROOT, "server", ".r8-escape-link");
+  try { symlinkSync("/etc", link); } catch { /* exists from prior run */ }
+  try {
+    assert.throws(() => retryTargetDirectory(card, { get: () => ({ directory: link }) }, roots), /unavailable/);
+  } finally { try { unlinkSync(link); } catch { /* already gone */ } }
+  // valid stored directory returns its canonical path
+  assert.equal(
+    retryTargetDirectory(card, { get: () => ({ directory: join(ROOT, "server") }) }, roots),
+    realpathSync(join(ROOT, "server")),
+  );
+  // handler sequence: rejection recorded, card retained, no job created
+  const mgr = newManager();
+  mgr.failedQueued.set("sess_old_r8", [{ ...card }]);
+  const before = mgr.jobs.size;
+  let kept;
+  try {
+    retryTargetDirectory(card, { get: () => ({ directory: "/etc" }) }, roots);
+    assert.fail("outside-roots stored directory must throw");
+  } catch (e) {
+    kept = mgr.noteFailedCardRejection("job-r8", "rejected", e.message);
+  }
+  assert.equal(kept.retryStatus, "rejected");
+  assert.equal(kept.retryJobId, null, "no job started pre-dispatch");
+  assert.equal(mgr.jobs.size, before, "no job created");
+  assert.equal(mgr.failedForSession("sess_old_r8").length, 1, "card retained");
 });

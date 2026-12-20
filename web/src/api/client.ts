@@ -25,7 +25,27 @@ export type Health = {
   activeJobs: number;
   maxJobs: number;
   authRequired: boolean;
+  /** ZWUI-088: which UI surface the server is serving — absent on older
+      servers. `serving` differs from `requested` when web/dist is missing. */
+  ui?: { requested: string; serving: "modern" | "legacy"; buildPresent: boolean; warning: string | null };
 };
+
+/** ZWUI-105: one per-project interactive shell (user PTY, not agent evidence). */
+export type ProjectShellInfo = {
+  id: string;
+  cwd: string;
+  title: string;
+  shell: string;
+  status: "running" | "exited";
+  pid: number | null;
+  cols: number;
+  rows: number;
+  createdAt: number;
+  lastActivityAt: number;
+  exitCode: number | null;
+  exitReason: string | null;
+};
+export type ShellCapability = { available: boolean; idleMs: number; maxPerProject: number };
 
 export type AppConfig = {
   authRequired: boolean;
@@ -38,6 +58,8 @@ export type AppConfig = {
   /** composer attachment preflight limits (enforced server-side) */
   maxUploadBytes: number;
   maxAttachments: number;
+  /** ZWUI-105: project shell availability on this server */
+  shell?: ShellCapability;
 };
 
 /** Dynamic-workflow run of a session (journal-backed summary). */
@@ -128,13 +150,26 @@ export type SessionInfo = {
   taskType?: string;
   createdAt: number;
   updatedAt: number;
+  subagents?: { id: string; label?: string; agentType?: string; model?: string; status: string; phase?: string; title?: string }[];
+  lastModel?: { providerId: string; modelId: string; variant?: string; mode?: string } | null;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
+  /** ZWUI-104: server-queued sends waiting on this session (sidebar badge) */
+  queueCount?: number;
 };
 
 /** One row of the agent's todo checklist (the desktop's Progress list). */
 export type TodoItem = { content: string; status: string; priority: string };
 
-export type ToolCard = { name: string; status: string; detail: string };
+export type ToolCard = {
+  name: string;
+  status: string;
+  detail: string;
+  createdAt?: number | null;
+  /** AskUserQuestion only: structured questions persisted with the tool part */
+  callId?: string;
+  interactionId?: string;
+  questions?: UserInputQuestion[];
+};
 export type FileCard = { mime: string; url: string; size: number | null; storageKind: string };
 // Desktop timeline separators interleaved with turns (model switches,
 // context compactions, session forks, goal-verification marks).
@@ -161,6 +196,7 @@ export type TranscriptTurn = {
 };
 
 export type SessionDetail = {
+  sessionLastModel?: unknown;
   session: SessionInfo;
   transcript: TranscriptTurn[];
   total: number;
@@ -177,10 +213,45 @@ export type SessionDetail = {
   runStartedAt?: number | null;
   /** server-side active job id (ZWUI-075) for in-flight reattachment */
   activeJobId?: string | null;
+  /** ZWUI-101: server-side queued sends, oldest first (refresh-persistent) */
+  queue?: QueuedSend[];
+  /** Dot round4 P2: queued sends settled SESSION_REPLACED, kept as visible
+   *  failed prompt cards until the user restores/dismisses them */
+  failedQueue?: FailedQueuedSend[];
   /** completed-turn working time (turn_usage sum) — desktop's "Worked for" */
   workedMs?: number | null;
   /** the agent's todo checklist (todo table) — the desktop's Progress list */
   todos?: TodoItem[] | null;
+};
+
+export type QueuedSend = {
+  jobId: string;
+  status: string;
+  position: number;
+  text: string;
+  model: string | null;
+  mode: string;
+  reasoningLevel: string | null;
+  createdAt: number;
+};
+
+export type FailedQueuedSend = {
+  jobId: string;
+  sessionId: string;
+  replacementSessionId: string | null;
+  code: string;
+  text: string;
+  model: string | null;
+  mode: string;
+  reasoningLevel: string | null;
+  attachments?: string[];
+  cwd?: string;
+  retryJobId?: string | null;
+  retryStatus?: string | null;
+  retryError?: string | null;
+  error: string;
+  createdAt: number;
+  failedAt: number;
 };
 
 export type JobStatus = {
@@ -204,6 +275,10 @@ export type ChatAccepted = {
   mode: string;
   model: string | null;
   replayed?: boolean;
+  /** ZWUI-101: queued vs started confirmation */
+  status?: string;
+  queued?: boolean;
+  position?: number;
 };
 
 /** One answer choice of a held permission request (wire options carry a
@@ -366,11 +441,36 @@ export class ApiClient {
       body: JSON.stringify({ name, data }),
     });
   }
-  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string }) {
+  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string; confirmNewSession?: boolean }) {
     return this.request<ChatAccepted>("/api/chat", { method: "POST", body: JSON.stringify(input) });
   }
   job(jobId: string) {
     return this.request<JobStatus>(`/api/jobs/${jobId}`);
+  }
+  sessionQueue(id: string) {
+    return this.request<{ sessionId: string; activeJobId: string | null; queue: QueuedSend[]; failedQueue?: FailedQueuedSend[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/queue`,
+    );
+  }
+  /** Dot round4 P2: user decided on a SESSION_REPLACED failed card. */
+  /** Dot round5 P2: server-idempotent retry per failed-job identity. */
+  retryFailedQueued(jobId: string, cwd?: string) {
+    return this.request<{ jobId: string; sessionId: string | null; status: string; queued: boolean; replayed: boolean }>(
+      `/api/jobs/${jobId}/failed-queued/retry`, { method: "POST", body: JSON.stringify({ cwd }) },
+    );
+  }
+  dismissFailedQueued(jobId: string) {
+    return this.request<{ ok: boolean }>(`/api/jobs/${jobId}/failed-queued`, { method: "DELETE" });
+  }
+  /** ZWUI-104: edit a still-queued send from the queue panel. */
+  editQueuedSend(jobId: string, text: string) {
+    return this.request<{ ok: boolean; queue: QueuedSend[] }>(`/api/jobs/${jobId}/queued`, {
+      method: "PATCH",
+      body: JSON.stringify({ text }),
+    });
+  }
+  cancelJob(jobId: string) {
+    return this.request<{ canceled: boolean }>(`/api/jobs/${jobId}/cancel`, { method: "POST", body: "{}" });
   }
   compactSession(sessionId: string, instructions?: string) {
     return this.request<{ engine: "agent" | "prompt"; state?: string; response?: string; jobId?: string }>(
@@ -450,6 +550,44 @@ export class ApiClient {
     return this.request<{ comments: GitHubComment[]; page: number; hasMore: boolean }>(
       `/api/github/issues/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${number}/comments?page=${page}`
     );
+  }
+  // ZWUI-105: per-project shell (PTY). Output streams over SSE with a
+  // single-use ticket + scrollback replay; input/resize are plain POSTs.
+  shells(cwd: string) {
+    return this.request<{ cwd: string; shells: ProjectShellInfo[]; capability: ShellCapability }>(
+      `/api/shells?cwd=${encodeURIComponent(cwd)}`,
+    );
+  }
+  createShell(cwd: string, cols?: number, rows?: number) {
+    return this.request<{ shell: ProjectShellInfo }>("/api/shells", {
+      method: "POST",
+      body: JSON.stringify({ cwd, cols, rows }),
+    });
+  }
+  shellInput(id: string, data: string) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    });
+  }
+  shellResize(id: string, cols: number, rows: number) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    });
+  }
+  restartShell(id: string) {
+    return this.request<{ shell: ProjectShellInfo }>(`/api/shells/${id}/restart`, { method: "POST", body: "{}" });
+  }
+  killShell(id: string) {
+    return this.request<{ id: string; killed: boolean }>(`/api/shells/${id}`, { method: "DELETE" });
+  }
+  async shellTicket(shellId: string): Promise<string> {
+    const r = await this.request<{ ticket: string }>("/api/shell-ticket", {
+      method: "POST",
+      body: JSON.stringify({ shellId }),
+    });
+    return r.ticket;
   }
   uploadUrl(name: string) {
     return `/api/uploads/${encodeURIComponent(name)}`;

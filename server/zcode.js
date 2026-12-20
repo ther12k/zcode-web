@@ -11,11 +11,12 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { AgentHostRegistry } from "./agent-host.mjs";
+import { RealtimeBus } from "./realtime.js";
 
 export const config = {
   cliEntry: process.env.ZCODE_CLI_ENTRY || "/opt/zcode/zcode.cjs",
@@ -70,8 +71,24 @@ class Job {
     this.mode = opts.mode;
     this.resumeSessionId = opts.sessionId || null;
     this.sessionId = opts.sessionId || null; // first event updates it for new chats
+    // Dot round3 P2: the queue owner is preserved SEPARATELY from the
+    // (possibly replaced) session identity. A consented follow-up to a
+    // missing session runs under a NEW sessionId, but sends queued behind
+    // it were addressed to the OLD id — completion must settle/drain the
+    // old owner's FIFO, not the replacement's.
+    this.queueOwnerSessionId = opts.sessionId || null;
+    this.confirmNewSession = opts.confirmNewSession === true;
     this.text = opts.text;
     this.requestId = opts.requestId || null;
+    // ZWUI-101: the explicit per-send choice, kept on the job so queued
+    // chips + status can show exactly what will run (never silently the
+    // session's previous model)
+    this.modelRef = opts.model || null;
+    this.reasoningLevel = opts.reasoningLevel || null;
+    // Dot round5 P2: authorized attachment refs ride on the job so a
+    // SESSION_REPLACED failed card can retry/restore WITH its files
+    this.attachments = [...(opts.attachments || [])];
+    this.onTerminal = null;
     this.lines = [];
     this.subscribers = new Set();
     // ZWUI-007: immutable status state machine
@@ -95,7 +112,11 @@ class Job {
     if (TERMINAL.has(this.status)) return;
     this.status = next;
     if (next === "running" && !this.startedAt) this.startedAt = Date.now();
-    if (TERMINAL.has(next)) this.finishedAt = Date.now();
+    if (TERMINAL.has(next)) {
+      this.finishedAt = Date.now();
+      const cb = this.onTerminal; this.onTerminal = null;
+      if (cb) { try { cb(this); } catch { /* terminal hooks must not break settle */ } }
+    }
   }
 
   publish(event) {
@@ -126,7 +147,7 @@ function killTree(proc, signal) {
   }
 }
 
-function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments }) {
+function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments, confirmNewSession }) {
   return JSON.stringify({
     text: String(text || "").trim(),
     sessionId: sessionId || null,
@@ -135,7 +156,47 @@ function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel,
     model: model || null,
     reasoningLevel: reasoningLevel || null,
     attachments: (attachments || []).map(String).sort(),
+    // Dot round3 P2: replacement consent is part of the payload identity —
+    // confirming a missing-session send and retrying under the SAME key
+    // must conflict (409), never silently replay the unconfirmed held job;
+    // an authorized retry uses a new key. Normalized to a strict boolean
+    // so omitted/false/"true" all fingerprint identically.
+    confirmNewSession: confirmNewSession === true,
   });
+}
+
+/** Dot round7+8 P2: retry target directory is FAIL-CLOSED — only the
+ *  server-resolved replacement session row counts, and its stored
+ *  directory must itself validate: non-blank, absolute, existing
+ *  directory, canonical (realpath) inside an allowed root. Missing
+ *  row, lookup error, blank/relative/missing/outside-roots directory
+ *  all reject pre-dispatch; never fall back to card.cwd and never
+ *  remap an outside path into the workspace (safeCwd's relative-name
+ *  reinterpretation must not apply to a stored directory). */
+export function retryTargetDirectory(card, store, allowedRoots) {
+  const fail = () => { throw Object.assign(new Error("replacement session directory unavailable — retry not sent"), { status: 409, code: "TARGET_CONTEXT_UNAVAILABLE" }); };
+  if (!card?.replacementSessionId) fail();
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) fail();
+  let repl;
+  try { repl = store.get(card.replacementSessionId); } catch { fail(); }
+  const stored = repl?.directory;
+  if (typeof stored !== "string" || !stored.trim() || stored !== stored.trim()) fail();
+  if (!isAbsolute(stored)) fail();
+  let canonical;
+  try {
+    canonical = realpathSync(stored);
+    if (!statSync(canonical).isDirectory()) fail();
+  } catch (e) {
+    if (e?.code === "TARGET_CONTEXT_UNAVAILABLE") throw e;
+    fail();
+  }
+  const inside = allowedRoots.some((root) => {
+    let realRoot;
+    try { realRoot = realpathSync(String(root)); } catch { realRoot = resolve(String(root)); }
+    return canonical === realRoot || canonical.startsWith(realRoot + sep);
+  });
+  if (!inside) fail();
+  return canonical;
 }
 
 export class JobManager {
@@ -145,6 +206,18 @@ export class JobManager {
     this.byRequest = new Map();
     // Same-session active concurrency lock: sessionId -> job
     this.bySession = new Map();
+    // ZWUI-101: per-session FIFO of sends accepted while a turn is running.
+    // Server-side (not tab state) so queued messages survive refresh and
+    // are visible to every viewer; dispatched in order on terminal.
+    this.sessionQueues = new Map(); // sessionId -> [{ job, opts }]
+    // Dot round4 P2: queued sends settled SESSION_REPLACED stay visible as
+    // failed prompt cards for viewers of the OLD session (the prompt has no
+    // transcript entry there) until the user explicitly restores/dismisses
+    // or the retention window passes. sessionId -> [card], oldest first.
+    this.failedQueued = new Map();
+    // ZWUI-104: one realtime bus for every session/job/queue transition,
+    // so any open web view follows live instead of polling (see realtime.js)
+    this.realtime = new RealtimeBus();
     // ZWUI-008: bounded replay buffers per job (SSE v2 Last-Event-ID)
     this.replayMax = Number(process.env.ZCODE_SSE_REPLAY_MAX || 4000);
     // Path 2: cwd -> agent-server host (lazily created — a registry at boot
@@ -167,7 +240,7 @@ export class JobManager {
 
   get activeCount() {
     let n = 0;
-    for (const job of this.jobs.values()) if (!TERMINAL.has(job.status)) n++;
+    for (const job of this.jobs.values()) if (!TERMINAL.has(job.status) && job.status !== "queued") n++;
     return n;
   }
 
@@ -195,6 +268,277 @@ export class JobManager {
     return this.bySession.get(sessionId) ?? null;
   }
 
+  /** ZWUI-101: queued sends for a session, oldest first, for UI chips. */
+  queueForSession(sessionId) {
+    const q = this.sessionQueues.get(sessionId) || [];
+    return q.map((e, i) => ({
+      jobId: e.job.id,
+      status: e.job.status,
+      position: i + 1,
+      text: String(e.job.text || "").slice(0, 200),
+      model: e.job.modelRef,
+      mode: e.job.mode,
+      reasoningLevel: e.job.reasoningLevel,
+      createdAt: e.job.createdAt,
+    }));
+  }
+
+  /** Dot round4 P2: failed queued prompt cards for a session (oldest
+   *  first) — a viewer opening/refreshing the old session still sees the
+   *  unsent prompt and can explicitly restore or dismiss it. */
+  failedForSession(sessionId) {
+    return (this.failedQueued.get(sessionId) || []).map((c) => ({ ...c }));
+  }
+
+  /** Explicit user decision on a failed card (restored to composer or
+   *  dismissed): remove it so no viewer keeps seeing a decided prompt. */
+  dismissFailedQueued(jobId) {
+    for (const [sessionId, cards] of this.failedQueued) {
+      const i = cards.findIndex((c) => c.jobId === jobId);
+      if (i === -1) continue;
+      cards.splice(i, 1);
+      if (!cards.length) this.failedQueued.delete(sessionId);
+      this.emitQueue(sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  /** Dot round6 P2: a pre-accept retry rejection (missing attachment,
+   *  cwd mismatch) is recorded ON the card and broadcast — never a
+   *  silent no-op; no retry job is started and the card is retained. */
+  /** Dot round7 P2: the card's active (or succeeded) retry attempt, if
+   *  any — resolved BEFORE pre-accept validation so a second viewer's
+   *  rejected request replays/preserves it instead of clearing it. */
+  activeRetryFor(jobId) {
+    const card = this.findFailedCard(jobId);
+    if (!card?.retryJobId) return null;
+    const job = this.jobs.get(card.retryJobId);
+    if (job && (!TERMINAL.has(job.status) || job.status === "succeeded")) return { job, card: { ...card } };
+    return null;
+  }
+
+  noteFailedCardRejection(jobId, status, error) {
+    const card = this.findFailedCard(jobId);
+    if (!card) return null;
+    // Dot round7 P2: a rejection must never clear another viewer's
+    // ACTIVE retry attempt — ownership/status stay linked.
+    if (this.activeRetryFor(jobId)) return { ...card };
+    card.retryJobId = null;
+    card.retryStatus = status;
+    card.retryError = error;
+    this.emitQueue(card.sessionId);
+    return { ...card };
+  }
+
+  findFailedCard(jobId) {
+    for (const cards of this.failedQueued.values()) {
+      const card = cards.find((c) => c.jobId === jobId);
+      if (card) return card;
+    }
+    return null;
+  }
+
+  /** Dot round5 P2: retry a failed card IDEMPOTENTLY per failed-job
+   *  identity — two viewers (or a double-click) get the SAME retry job,
+   *  never two turns. The card is retained while the retry runs and if
+   *  it terminally fails (202 acceptance is not delivery); only a
+   *  succeeded retry (or explicit dismiss/restore) clears it. A retry
+   *  after a terminal failure is a new attempt under a new request id. */
+  retryFailedQueued(jobId, { cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl } = {}) {
+    const card = this.findFailedCard(jobId);
+    if (!card) return null;
+    if (!card.replacementSessionId) {
+      throw Object.assign(new Error("failed card has no replacement session to retry into"), { status: 409, code: "NO_REPLACEMENT_SESSION" });
+    }
+    if (card.retryJobId) {
+      const existing = this.jobs.get(card.retryJobId);
+      if (existing && !TERMINAL.has(existing.status)) return { job: existing, replayed: true, card: { ...card } };
+      if (existing?.status === "succeeded") return { job: existing, replayed: true, card: { ...card } };
+      card.retryJobId = null; // terminal failure: card retained, new attempt allowed
+    }
+    card.retryAttempt = (card.retryAttempt || 0) + 1;
+    const { job, queued, position } = this.start({
+      text: card.text,
+      sessionId: card.replacementSessionId,
+      cwd: cwd || card.cwd,
+      mode: mode || card.mode,
+      model: model ?? card.model,
+      reasoningLevel: reasoningLevel ?? card.reasoningLevel,
+      modelApiKey, modelBaseUrl,
+      attachments: [...(card.attachments || [])],
+      requestId: `failed-retry:${jobId}:${card.retryAttempt}`,
+    });
+    card.retryJobId = job.id;
+    card.retryStatus = job.status;
+    card.retryError = null;
+    job.onTerminal = (done) => {
+      if (done.status === "succeeded") { this.dismissFailedQueued(jobId); return; }
+      const c = this.findFailedCard(jobId);
+      if (!c) return;
+      c.retryJobId = null;
+      c.retryStatus = done.status;
+      c.retryError = done.error || `retry ${done.status}`;
+      this.emitQueue(c.sessionId);
+    };
+    if (TERMINAL.has(job.status)) job.onTerminal?.(job);
+    this.emitQueue(card.sessionId);
+    return { job, replayed: false, queued: !!queued, position, card: { ...card } };
+  }
+
+  /** ZWUI-104: publish a job lifecycle event on the realtime bus. */
+  emitJob(type, job, extra = {}) {
+    this.realtime.publish(type, {
+      sessionId: job.sessionId || job.resumeSessionId || null,
+      jobId: job.id,
+      status: job.status,
+      model: job.modelRef,
+      mode: job.mode,
+      reasoningLevel: job.reasoningLevel,
+      ...extra,
+    });
+  }
+
+  /** ZWUI-104: queue snapshot event — chips/panel/badge reconcile from it. */
+  emitQueue(sessionId) {
+    if (!sessionId) return;
+    this.realtime.publish("queue.changed", {
+      sessionId,
+      queue: this.queueForSession(sessionId),
+      failedQueue: this.failedForSession(sessionId),
+    });
+  }
+
+  /** ZWUI-104: edit a still-queued send's text in place (panel edit). */
+  editQueued(jobId, text) {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status !== "queued") return null;
+    const q = this.sessionQueues.get(job.sessionId) || [];
+    const entry = q.find((e) => e.job.id === jobId);
+    if (!entry) return null;
+    job.text = text;
+    entry.opts.text = text;
+    this.emitQueue(job.sessionId);
+    return this.queueForSession(job.sessionId);
+  }
+
+  /** Dispatch the next queued send for a session whose active job ended. */
+  dispatchNext(sessionId) {
+    if (!sessionId) return;
+    const q = this.sessionQueues.get(sessionId);
+    if (!q || !q.length) return;
+    const active = this.bySession.get(sessionId);
+    if (active && !TERMINAL.has(active.status)) return;
+    const next = q.shift();
+    if (!q.length) this.sessionQueues.delete(sessionId);
+    try {
+      this.launch(next.job, next.opts);
+    } catch (e) {
+      next.job.error = e?.message || String(e);
+      next.job.setStatus("failed");
+      this.dispatchNext(sessionId);
+    }
+  }
+
+  /** Dot round3 P2: a consented send replaced its missing session with a
+   *  new one. Sends queued under the OLD owner were addressed to that old
+   *  chat — they must not sit queued indefinitely (completion drains the
+   *  replacement id) and must not be forwarded into the new chat without
+   *  their OWN replacement consent. Unconsented entries settle visibly as
+   *  failed (terminal done event + realtime + queue snapshot); entries
+   *  carrying their own confirmNewSession stay queued under the old owner
+   *  and dispatchNext(owner) launches them on completion, where they
+   *  create their own replacement. Returns how many settled. */
+  settleReplacedQueue(ownerSessionId, replacementSessionId) {
+    if (!ownerSessionId || ownerSessionId === replacementSessionId) return 0;
+    const q = this.sessionQueues.get(ownerSessionId);
+    if (!q || !q.length) return 0;
+    const keep = [];
+    let settled = 0;
+    for (const entry of q) {
+      if (entry.opts?.confirmNewSession === true) {
+        keep.push(entry);
+        continue;
+      }
+      const job = entry.job;
+      if (TERMINAL.has(job.status)) continue;
+      job.error =
+        `Session ${ownerSessionId} no longer exists and was replaced by a new chat; ` +
+        "this queued message was not forwarded to the new chat. Resend it there if still wanted.";
+      job.setStatus("failed");
+      const done = {
+        kind: "done",
+        id: (job.lines[job.lines.length - 1]?.id || 0) + 1,
+        exitCode: null,
+        error: job.error,
+        sessionId: ownerSessionId,
+        replacementSessionId: replacementSessionId || null,
+        status: job.status,
+        timedOut: false,
+        cancelRequested: false,
+        killSignal: null,
+        code: "SESSION_REPLACED",
+      };
+      job.lines.push(done);
+      job.publish(done);
+      // Dot round4 P2: preserve the unsent prompt as a visible failed card
+      // for viewers of the old session — the queue chip disappearing with
+      // no transcript entry read as silent loss. The card (and the realtime
+      // event) carry the full text so the user can explicitly restore it
+      // to the composer; nothing is forwarded automatically.
+      const card = {
+        jobId: job.id,
+        sessionId: ownerSessionId,
+        replacementSessionId: replacementSessionId || null,
+        code: "SESSION_REPLACED",
+        text: String(job.text || ""),
+        model: job.modelRef,
+        mode: job.mode,
+        reasoningLevel: job.reasoningLevel,
+        attachments: [...(job.attachments || entry.opts?.attachments || [])],
+        cwd: job.cwd,
+        retryJobId: null,
+        retryStatus: null,
+        retryError: null,
+        retryAttempt: 0,
+        error: job.error,
+        createdAt: job.createdAt,
+        failedAt: Date.now(),
+      };
+      const cards = this.failedQueued.get(ownerSessionId) || [];
+      cards.push(card);
+      while (cards.length > 20) cards.shift();
+      this.failedQueued.set(ownerSessionId, cards);
+      setTimeout(() => this.dismissFailedQueued(job.id), config.jobRetentionMs).unref();
+      this.emitJob("job.done", job, {
+        exitCode: null,
+        code: "SESSION_REPLACED",
+        error: job.error,
+        text: card.text,
+        attachments: card.attachments,
+        replacementSessionId: card.replacementSessionId,
+      });
+      setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
+      settled++;
+    }
+    if (keep.length) this.sessionQueues.set(ownerSessionId, keep);
+    else this.sessionQueues.delete(ownerSessionId);
+    if (settled) this.emitQueue(ownerSessionId);
+    return settled;
+  }
+
+  /** Terminal drain for BOTH identities: the replacement session's FIFO
+   *  and the preserved queue owner's (settling unconsented old entries,
+   *  dispatching consented ones under their own authorization). */
+  drainQueuesAfterTerminal(job) {
+    const owner = job.queueOwnerSessionId;
+    if (owner && owner !== job.sessionId) {
+      this.settleReplacedQueue(owner, job.sessionId);
+      this.dispatchNext(owner);
+    }
+    this.dispatchNext(job.sessionId);
+  }
+
   findByIdempotencyKey(requestId, payload) {
     if (!requestId) return null;
     const entry = this.byRequest.get(requestId);
@@ -211,9 +555,9 @@ export class JobManager {
     return entry.job;
   }
 
-  start({ text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId }) {
+  start({ text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession }) {
     // idempotent resubmission returns the original job (or rejects on conflict)
-    const fp = requestId ? requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments }) : null;
+    const fp = requestId ? requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel, attachments, confirmNewSession }) : null;
     if (requestId) {
       const existing = this.byRequest.get(requestId);
       if (existing) {
@@ -232,23 +576,41 @@ export class JobManager {
     if (!config.allowedModes.includes(mode)) {
       throw Object.assign(new Error(`Mode "${mode}" not allowed`), { status: 400 });
     }
+    const job = new Job({ text, sessionId, cwd, mode, requestId, model, reasoningLevel, confirmNewSession, attachments });
+    if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
+    this.jobs.set(job.id, job);
+    // ZWUI-101: a send while this session's turn is running is ACCEPTED
+    // into the server-side FIFO (visible + refresh-persistent), not a 409
+    // the sender cannot see. It launches when the active job terminates.
     if (sessionId) {
       const activeSessionJob = this.bySession.get(sessionId);
       if (activeSessionJob && !TERMINAL.has(activeSessionJob.status)) {
-        const err = new Error(`Session ${sessionId} is busy with an active run`);
-        err.status = 409;
-        err.code = "SESSION_BUSY";
-        err.jobId = activeSessionJob.id;
-        throw err;
+        const q = this.sessionQueues.get(sessionId) || [];
+        q.push({ job, opts: { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession } });
+        this.sessionQueues.set(sessionId, q);
+        this.emitJob("job.queued", job, { position: q.length, text: String(text || "").slice(0, 200) });
+        this.emitQueue(sessionId);
+        return { job, replayed: false, queued: true, position: q.length };
       }
     }
     if (this.activeCount >= config.maxJobs) {
+      this.jobs.delete(job.id);
+      if (requestId) this.byRequest.delete(requestId);
       throw Object.assign(new Error("Too many running jobs, try again shortly"), { status: 429 });
     }
-
-    const job = new Job({ text, sessionId, cwd, mode, requestId });
-    if (requestId) this.byRequest.set(requestId, { job, fingerprint: fp });
     if (sessionId) this.bySession.set(sessionId, job);
+    return this.launch(job, { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, requestId, confirmNewSession });
+  }
+
+  /** Launch an accepted job now (immediate send or dequeued FIFO entry). */
+  launch(job, { text, sessionId, cwd, mode, model, reasoningLevel, modelApiKey, modelBaseUrl, attachments, confirmNewSession }) {
+    if (sessionId) this.bySession.set(sessionId, job);
+    // ZWUI-104: dequeued/immediate start is a live transition; the queue
+    // snapshot right after shows the remaining FIFO positions
+    queueMicrotask(() => {
+      this.emitJob("job.started", job, { text: String(text || "").slice(0, 200) });
+      this.emitQueue(job.sessionId || sessionId);
+    });
 
     // Path 2: long-lived agent-server engine with native cancellation.
     // Attachment jobs stay on the prompt engine (--attach is prompt-only).
@@ -256,7 +618,7 @@ export class JobManager {
       // async on purpose: the API returns 202 immediately and the SSE stream
       // carries session events once the host is up; setup failures terminate
       // the job through the same terminal-event contract as the prompt path
-      this.startAgentJob(job, { text, mode, model, reasoningLevel });
+      this.startAgentJob(job, { text, mode, model, reasoningLevel, confirmNewSession: confirmNewSession === true });
       this.jobs.set(job.id, job);
       job.setStatus("running");
       return { job, replayed: false };
@@ -306,6 +668,19 @@ export class JobManager {
         job.lines.shift();
       }
       job.publish(event);
+      // ZWUI-104: mirror onto the global bus as a compact summary (the
+      // per-job SSE keeps the full line; the bus carries type + tokens)
+      if (event.kind === "done") {
+        this.emitJob("job.done", job, { exitCode: event.exitCode ?? null });
+        this.emitQueue(job.sessionId);
+      } else if (event.kind === "line") {
+        const line = event.line || {};
+        const usage = line.payload?.usage || line.payload?.tokens || null;
+        this.emitJob("job.event", job, {
+          lineType: line.type || null,
+          ...(usage ? { tokens: usage.total ?? usage.totalTokens ?? null } : {}),
+        });
+      }
       return event;
     };
 
@@ -402,6 +777,7 @@ export class JobManager {
       // eviction policy must preserve reconciliation, not silently restore
       // false busy states.
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
+      this.drainQueuesAfterTerminal(job);
     };
 
     const timer = setTimeout(() => {
@@ -436,13 +812,26 @@ export class JobManager {
   // session/stop aborts the turn and the CLI itself tree-kills the turn's
   // tools (pinned-verified on 0.16.9) — no process kill, session stays
   // usable, host stays alive for the next message.
-  async startAgentJob(job, { text, mode, model, reasoningLevel }) {
+  async startAgentJob(job, { text, mode, model, reasoningLevel, confirmNewSession }) {
     let lastEventId = 0;
     const record = (event) => {
       event.id = ++lastEventId;
       job.lines.push(event);
       if (job.lines.length > this.replayMax) job.lines.shift();
       job.publish(event);
+      // ZWUI-104: mirror onto the global bus as a compact summary (the
+      // per-job SSE keeps the full line; the bus carries type + tokens)
+      if (event.kind === "done") {
+        this.emitJob("job.done", job, { exitCode: event.exitCode ?? null });
+        this.emitQueue(job.sessionId);
+      } else if (event.kind === "line") {
+        const line = event.line || {};
+        const usage = line.payload?.usage || line.payload?.tokens || null;
+        this.emitJob("job.event", job, {
+          lineType: line.type || null,
+          ...(usage ? { tokens: usage.total ?? usage.totalTokens ?? null } : {}),
+        });
+      }
       return event;
     };
 
@@ -470,6 +859,7 @@ export class JobManager {
         ...(job.resultType ? { resultType: job.resultType } : {}),
       });
       settled = true;
+      this.drainQueuesAfterTerminal(job);
       clearTimeout(timeoutTimer);
       host?.listeners?.delete(listener);
       setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
@@ -598,16 +988,37 @@ export class JobManager {
       host.listeners.add(listener);
       job.agent = { host, sessionId: job.resumeSessionId };
 
-      const { sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode });
+      const { sessionId, resumed } = await host.ensureSession({ resumeId: job.resumeSessionId, mode, confirmNewSession: confirmNewSession === true });
       job.sessionId = sessionId;
       job.agent.sessionId = sessionId;
       this.bySession.set(sessionId, job);
+      // Dot round3 P2: the missing session was replaced — settle sends
+      // already queued under the old owner NOW (visibly, no forwarding
+      // without their own consent) instead of leaving them for a
+      // completion drain keyed by the replacement id. Sends arriving
+      // later still queue under the old owner (bySession keeps this job
+      // there until terminal) and drainQueuesAfterTerminal settles them.
+      if (job.queueOwnerSessionId && sessionId !== job.queueOwnerSessionId) {
+        this.settleReplacedQueue(job.queueOwnerSessionId, sessionId);
+      }
       // follow-ups may change the mode (the UI sends it with every message);
-      // resume keeps the session's old mode, so reconcile before sending
+      // resume keeps the session's old mode, so reconcile before sending.
+      // Dot round4 P2: the cache now holds the ACTUAL runtime mode (or null
+      // when unknown) — a mismatch/unknown forces setMode, and a rejected
+      // transition fails the job BEFORE send instead of silently sending
+      // with the prior mode's behavior (e.g. Plan ask running as Build).
       const stored = host.sessions.get(sessionId);
-      if (mode && stored && stored.mode !== mode) {
-        await host.setMode(sessionId, mode).catch(() => {});
-        stored.mode = mode;
+      if (mode && stored?.mode !== mode) {
+        try {
+          await host.setMode(sessionId, mode);
+        } catch (e) {
+          throw new Error(
+            `Could not switch session to ${mode} mode (${e?.message || e}). ` +
+            "Your message was NOT sent — retry sending.",
+          );
+        }
+        if (stored) stored.mode = mode;
+        else host.sessions.set(sessionId, { mode });
       }
       if (!resumed && !job.resumeSessionId) {
         record({ kind: "line", line: { type: "session.created", sessionId, payload: {} } });
@@ -708,7 +1119,10 @@ export class JobManager {
     }
     for (const host of candidates) {
       if (!host.pendingPermissions?.has(id)) continue;
-      const resolved = host.resolvePermission(id, optionId);
+      const resolved = host.resolvePermission(id, optionId, sessionId);
+      if (resolved === "mismatch") {
+        throw Object.assign(new Error(`permission request ${id} does not belong to session ${sessionId}`), { status: 409, code: "PERMISSION_SESSION_MISMATCH" });
+      }
       if (!resolved) {
         throw Object.assign(new Error(`unknown option "${optionId}" for permission request ${id}`), { status: 400, code: "BAD_PERMISSION_OPTION" });
       }
@@ -720,7 +1134,7 @@ export class JobManager {
   /** Answer a held AskUserQuestion escalation from the web UI (agent
    *  engine). accept carries answers keyed by question text; the host
    *  forwards them as the wire content the CLI feeds back into the tool. */
-  async resolveUserInput({ sessionId, requestId, action, answers }) {
+  async resolveUserInput({ sessionId, requestId, action, answers, cwd }) {
     if (!this.agentHosts) {
       throw Object.assign(new Error("user input UI requires the agent engine"), { status: 501, code: "ENGINE_UNSUPPORTED" });
     }
@@ -735,15 +1149,45 @@ export class JobManager {
     for (const host of this.agentHosts.hosts.values()) {
       if (!candidates.includes(host)) candidates.push(host);
     }
-    for (const host of candidates) {
-      if (!host.pendingUserInputs?.has(id)) continue;
-      const resolved = host.resolveUserInput(id, act, answers);
-      if (!resolved) {
-        throw Object.assign(new Error("an accepted answer needs at least one non-empty answer"), { status: 400, code: "BAD_USER_INPUT" });
+    const tryHosts = () => {
+      for (const host of candidates) {
+        if (!host.pendingUserInputs?.has(id)) continue;
+        const resolved = host.resolveUserInput(id, act, answers, sessionId);
+        if (resolved === "mismatch") {
+          // exact sessionId+requestId binding: reject, settle nothing, and
+          // do not fall into desktop-recovery for someone else's question
+          throw Object.assign(new Error(`user input request ${id} does not belong to session ${sessionId}`), { status: 409, code: "USER_INPUT_SESSION_MISMATCH" });
+        }
+        if (!resolved) {
+          throw Object.assign(new Error("an accepted answer needs at least one non-empty answer"), { status: 400, code: "BAD_USER_INPUT" });
+        }
+        return resolved;
       }
-      return resolved;
+      return null;
+    };
+    const direct = tryHosts();
+    if (direct) return direct;
+    // The question may be held by the desktop app's agent-server, not one
+    // of ours. Resuming + subscribing the session on our host gives the CLI
+    // a chance to replay/recover the held interaction to us; if it does,
+    // answer it here. If not, the desktop still owns it — say so plainly.
+    if (cwd) {
+      try {
+        const host = await this.agentHosts.acquire(cwd);
+        if (!candidates.includes(host)) candidates.push(host);
+        await host.ensureSession({ resumeId: sessionId, strict: true });
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const recovered = tryHosts();
+          if (recovered) return recovered;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      } catch (e) {
+        if (e?.code === "BAD_USER_INPUT" || e?.code === "USER_INPUT_SESSION_MISMATCH") throw e;
+        // recovery is best-effort; fall through to the honest 404 below
+      }
     }
-    throw Object.assign(new Error(`no pending user input request ${id}`), { status: 404, code: "USER_INPUT_NOT_FOUND" });
+    throw Object.assign(new Error("This question is waiting in the ZCode desktop app — answer it there, or keep this page open and it will update once answered."), { status: 404, code: "USER_INPUT_NOT_FOUND" });
   }
 
   /** Read-only dynamic-workflow faces (agent engine only): runs list,
@@ -814,6 +1258,9 @@ export class JobManager {
     };
     job.lines.push(done);
     job.publish(done);
+    this.emitJob("job.done", job, { exitCode: null });
+    this.emitQueue(job.sessionId);
+    this.drainQueuesAfterTerminal(job);
     setTimeout(() => this.evictJob(job), config.jobRetentionMs).unref();
   }
 
@@ -840,6 +1287,16 @@ export class JobManager {
   cancel(jobId) {
     const job = this.jobs.get(jobId);
     if (!job || TERMINAL.has(job.status)) return false;
+    if (job.status === "queued") {
+      const q = this.sessionQueues.get(job.sessionId) || [];
+      const i = q.findIndex((e) => e.job.id === job.id);
+      if (i >= 0) q.splice(i, 1);
+      if (!q.length) this.sessionQueues.delete(job.sessionId);
+      job.setStatus("cancelled");
+      this.emitJob("job.done", job, { exitCode: null });
+      this.emitQueue(job.sessionId);
+      return true;
+    }
     if (job.status === "stopping") return true;
     job.cancelRequested = true;
     job.setStatus("stopping");

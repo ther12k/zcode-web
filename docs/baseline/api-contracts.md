@@ -23,7 +23,7 @@ the CLI's database is never written for search.
 
 | Method & path | Request | Response | Notes |
 |---|---|---|---|
-| GET /api/health | — | `{ok, cli{entry,present}, db{path,present}, providerConfigured, workspaceRoot, activeJobs, maxJobs, authRequired}` | also used by Docker healthcheck (bearer) |
+| GET /api/health | — | `{ok, instance, cli{entry,engine,present}, cliRuntime{executable,present,isExplicit,warning}, db{path,present}, providerConfigured, workspaceRoot, activeJobs, maxJobs, authRequired, ui{requested,serving,buildPresent,warning}}` | also used by Docker healthcheck (bearer). `ui.serving` is the UI surface on the wire: `legacy` with a non-null `ui.warning` when `web/dist` is missing (ZWUI-088) |
 | GET /api/config | — | `{authRequired, workspaceRoot, allowedRoots[], modes[], defaultMode, cliPresent, providerConfigured}` | |
 | GET /api/models | — | `{models: [{ref, provider, providerName, model, isDefault}]}` | keys/baseURL never leave the server |
 | GET /api/projects | — | `{roots: [{path, projects[]}]}` | dirs under each allowed root, dotfiles excluded |
