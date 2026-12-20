@@ -1927,6 +1927,10 @@ async function handleApi(req, res, url) {
     for (const event of events) write(event);
     res.write(`data: ${JSON.stringify({ kind: "hello", latest })}\n\n`);
     const unsubscribe = jobs.realtime.subscribe(write);
+    // Seed the shared-store signature NOW (not on the 5s mtime tick): a
+    // desktop write landing before the first tick would otherwise be
+    // absorbed into the seed signature and never published live.
+    if (!storeSignature) checkStoreChanged();
     // data ping (not just a comment) so the client can show last-event age
     const heartbeat = setInterval(() => {
       try { res.write(`data: ${JSON.stringify({ kind: "ping", at: Date.now() })}\n\n`); } catch {}
