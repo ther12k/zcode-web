@@ -1132,10 +1132,11 @@ test("round6: noteFailedCardRejection surfaces error, card retained, no job", as
 test("round7: retry target fail-closed + active retry preserved on rejection", async () => {
   const card = { jobId: "job-r7", sessionId: "sess_old_r7", replacementSessionId: "sess_new_r7", text: "x", attachments: [], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 };
   for (const store of [{ get: () => null }, { get: () => { throw new Error("db boom"); } }, { get: () => ({}) }]) {
-    assert.throws(() => retryTargetDirectory(card, store), (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409);
+    assert.throws(() => retryTargetDirectory(card, store, [ROOT]), (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409);
   }
-  assert.throws(() => retryTargetDirectory({ ...card, replacementSessionId: null }, { get: () => ({ directory: ROOT }) }), /unavailable/);
-  assert.equal(retryTargetDirectory(card, { get: () => ({ directory: ROOT }) }), ROOT);
+  assert.throws(() => retryTargetDirectory({ ...card, replacementSessionId: null }, { get: () => ({ directory: ROOT }) }, [ROOT]), /unavailable/);
+  const { realpathSync } = await import("node:fs");
+  assert.equal(retryTargetDirectory(card, { get: () => ({ directory: ROOT }) }, [ROOT]), realpathSync(ROOT));
 
   const mgr = newManager();
   const activeJob = { id: "retry-active-r7", sessionId: "sess_new_r7", status: "running" };
@@ -1152,4 +1153,48 @@ test("round7: retry target fail-closed + active retry preserved on rejection", a
   assert.equal(again.replayed, true);
   assert.equal(mgr.jobs.size, before, "exactly one dispatch — no duplicate job");
   assert.equal(mgr.failedForSession("sess_old_r7")[0].retryJobId, activeJob.id, "original attempt remains linked");
+});
+
+// Dot round8 P2: stored replacement directory must validate as-is —
+// non-blank, absolute, existing, canonical inside allowed roots, no
+// remapping of an outside path into the workspace. Rejection retains
+// the card and starts no job (handler records the rejection; the
+// HTTP handler negative is in tests/server.test.mjs).
+test("round8: stored retry directory outside roots / blank / missing rejects, card retained, no job", async () => {
+  const { realpathSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const card = { jobId: "job-r8", sessionId: "sess_old_r8", replacementSessionId: "sess_new_r8", text: "x", attachments: [], cwd: ROOT, retryJobId: null, retryStatus: null, retryError: null, retryAttempt: 0 };
+  const roots = [join(ROOT, "server")]; // allowed root is a subdir; ROOT itself is outside it
+  for (const directory of ["/etc", ROOT, "   ", "", "relative/path", join(ROOT, "server", "does-not-exist-r8"), join(ROOT, "server", "zcode.js")]) {
+    assert.throws(
+      () => retryTargetDirectory(card, { get: () => ({ directory }) }, roots),
+      (e) => e.code === "TARGET_CONTEXT_UNAVAILABLE" && e.status === 409,
+      `stored directory ${JSON.stringify(directory)} must reject`,
+    );
+  }
+  // symlink inside roots pointing outside must reject (canonical check)
+  const link = join(ROOT, "server", ".r8-escape-link");
+  try { symlinkSync("/etc", link); } catch { /* exists from prior run */ }
+  try {
+    assert.throws(() => retryTargetDirectory(card, { get: () => ({ directory: link }) }, roots), /unavailable/);
+  } finally { try { unlinkSync(link); } catch { /* already gone */ } }
+  // valid stored directory returns its canonical path
+  assert.equal(
+    retryTargetDirectory(card, { get: () => ({ directory: join(ROOT, "server") }) }, roots),
+    realpathSync(join(ROOT, "server")),
+  );
+  // handler sequence: rejection recorded, card retained, no job created
+  const mgr = newManager();
+  mgr.failedQueued.set("sess_old_r8", [{ ...card }]);
+  const before = mgr.jobs.size;
+  let kept;
+  try {
+    retryTargetDirectory(card, { get: () => ({ directory: "/etc" }) }, roots);
+    assert.fail("outside-roots stored directory must throw");
+  } catch (e) {
+    kept = mgr.noteFailedCardRejection("job-r8", "rejected", e.message);
+  }
+  assert.equal(kept.retryStatus, "rejected");
+  assert.equal(kept.retryJobId, null, "no job started pre-dispatch");
+  assert.equal(mgr.jobs.size, before, "no job created");
+  assert.equal(mgr.failedForSession("sess_old_r8").length, 1, "card retained");
 });

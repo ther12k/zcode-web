@@ -1759,16 +1759,18 @@ async function handleApi(req, res, url) {
     }
     const modelEntry = card.model ? listModels({ withKeys: true }).find((m) => m.ref === card.model) || null : null;
     if (card.model && !modelEntry) return sendJson(res, 400, { error: `model "${card.model}" is not available on this host`, code: "BAD_MODEL" });
-    // Dot round6 P2: retry cwd is bound to the CANONICAL directory of
+    // Dot round6+8 P2: retry cwd is bound to the CANONICAL directory of
     // the server-resolved replacement session, never client-supplied.
-    // A client cwd that disagrees fails pre-dispatch, card retained.
-    let canonical;
-    try { canonical = retryTargetDirectory(card, store); } catch (e) {
+    // The stored directory must validate as-is (non-blank, existing,
+    // canonical inside allowed roots) — safeCwd must NOT reinterpret
+    // an outside stored path as a workspace-relative name. Rejection
+    // is recorded on the card, retained, no job started. A client cwd
+    // that disagrees also fails pre-dispatch, card retained.
+    let cwd;
+    try { cwd = retryTargetDirectory(card, store, REAL_ROOTS); } catch (e) {
       const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", e.message);
       return sendJson(res, e.status || 409, { error: e.message, code: e.code, card: kept });
     }
-    let cwd;
-    try { cwd = safeCwd(canonical); } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
     if (body.cwd && realpathOf(resolve(String(body.cwd))) !== realpathOf(cwd)) {
       const msg = "retry cwd does not match the replacement session directory";
       const kept = jobs.noteFailedCardRejection(failedRetryMatch[1], "rejected", msg);

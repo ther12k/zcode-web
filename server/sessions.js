@@ -135,12 +135,12 @@ export class SessionStore {
     }
     let db;
     try {
-      db = new DatabaseSync(this.dbPath, { readOnly: true });
+      db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
     } catch (openErr) {
       // readonly open can fail while the CLI holds a write lock in WAL edge
       // cases — retry through a normal connection before giving up
       try {
-        db = new DatabaseSync(this.dbPath);
+        db = new DatabaseSync(this.dbPath, { timeout: 5000 });
       } catch {
         const e = new Error("session database could not be opened: " + openErr.message);
         e.code = "DB_OPEN_FAILED";
@@ -653,7 +653,7 @@ export class ContentSearchIndex {
     if (!existsSync(this.sourceDbPath)) return null;
     if (!this.ready) {
       mkdirSync(dirname(this.dbPath), { recursive: true });
-      const db = new DatabaseSync(this.dbPath);
+      const db = new DatabaseSync(this.dbPath, { timeout: 5000 });
       db.exec(`
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(text, session_id UNINDEXED, message_id UNINDEXED);
@@ -684,7 +684,7 @@ export class ContentSearchIndex {
     // ZWUI-059: a missing source DB is a normal condition (fresh install),
     // not a crash — report an empty index instead of throwing ENOENT.
     if (!existsSync(this.sourceDbPath)) return { indexedThrough: 0, total: 0 };
-    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true });
+    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true, timeout: 5000 });
     try {
       if (!this.#open()) return { indexedThrough: 0, total: 0 };
       const total = this.#maxSourceRowid(source);
@@ -746,7 +746,7 @@ export class ContentSearchIndex {
 // marks user-set titles with title_source='custom' (the schema's CHECK
 // allows default/first_input/generated/custom — 'user' violates it).
 export function renameSession(dbPath, sessionId, title) {
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
   try {
     const info = db
       .prepare("UPDATE session SET title = ?, title_source = 'custom', time_title_updated = ? WHERE id = ? AND id NOT LIKE 'sess_subagent_%'")

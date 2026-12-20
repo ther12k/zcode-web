@@ -2824,3 +2824,93 @@ describe("Dot round3 consent idempotency + shell generation", () => {
     }
   });
 });
+
+// Dot round8 P2 handler negative: stored replacement directory outside
+// allowed roots, body.cwd omitted — retry must reject pre-dispatch
+// (409 TARGET_CONTEXT_UNAVAILABLE), card retained with rejection
+// recorded, and NO job created (safeCwd must not remap /etc into the
+// workspace). Real HTTP handler against an agent-engine server whose
+// fake agent-server replaces the missing session.
+describe("Dot round8 stored retry directory handler", () => {
+  it("outside-roots stored directory + omitted body.cwd = 409, card retained, no job", async () => {
+    const ws2 = mkdtempSync(join(tmpdir(), "zc-r8-ws-"));
+    mkdirSync(join(ws2, "proj"), { recursive: true });
+    const home2 = mkdtempSync(join(tmpdir(), "zc-r8-home-"));
+    mkdirSync(join(home2, "provider"), { recursive: true });
+    mkdirSync(join(home2, "cli", "db"), { recursive: true });
+    writeFileSync(join(home2, "provider", "zcode-builtin.json"), "{}");
+    const scen = join(home2, "scenario");
+    writeFileSync(scen, "hold");
+    const port = PORT + 22;
+    const base = `http://127.0.0.1:${port}`;
+    const nonce = randomUUID();
+    const proc = spawn(process.execPath, [join(SERVER_ROOT, "server", "index.js")], {
+      env: {
+        ...process.env, PORT: String(port), HOST: "127.0.0.1",
+        ZCODE_WEB_TOKEN: TOKEN, ZCODE_INSTANCE_ID: nonce,
+        ZCODE_CLI_ENTRY: join(SERVER_ROOT, "tests", "fixtures", "fake-agent-server.mjs"),
+        ZCODE_CLI_NODE: process.execPath, ZCODE_BRIDGE_ENGINE: "agent",
+        ZCODE_WORKSPACE_ROOT: ws2, ZCODE_HOME: home2,
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(home2, "provider", "zcode-builtin.json"),
+        FAKE_SCENARIO_FILE: scen, ZCODE_JOB_TIMEOUT_MS: "20000",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stderr.on("data", (c) => process.stderr.write(c));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      await waitForVerifiedServer(proc, base, nonce);
+      const postChat = async (body) => {
+        const r = await fetch(`${base}/api/chat`, {
+          method: "POST", headers: auth,
+          body: JSON.stringify({ cwd: join(ws2, "proj"), mode: "plan", ...body }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      };
+      // consented send replaces the missing session; the queued send
+      // behind it settles as a SESSION_REPLACED failed card
+      let card = null;
+      let old = null;
+      for (let attempt = 0; attempt < 10 && !card; attempt++) {
+        old = `sess_old_r8_${attempt}`;
+        const j1 = await postChat({ text: "first", sessionId: old, confirmNewSession: true });
+        assert.equal(j1.status, 202);
+        const j2 = await postChat({ text: "queued prompt", sessionId: old });
+        assert.equal(j2.status, 202);
+        for (let i = 0; i < 40 && !card; i++) {
+          const q = await (await fetch(`${base}/api/sessions/${old}/queue`, { headers: auth })).json().catch(() => null);
+          if (q?.failedQueue?.length) card = q.failedQueue[0];
+          else await sleep(100);
+        }
+      }
+      assert.ok(card, "failed card created by replacement settle");
+      assert.ok(card.replacementSessionId, "card carries replacement session");
+      // stored replacement directory points OUTSIDE allowed roots
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 5000 });
+      db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
+      db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
+        .run(card.replacementSessionId, "repl", "/etc", 1, Date.now());
+      db.close();
+      // retry with body.cwd OMITTED: no remapping, no dispatch
+      const r = await fetch(`${base}/api/jobs/${card.jobId}/failed-queued/retry`, {
+        method: "POST", headers: auth, body: JSON.stringify({}),
+      });
+      assert.equal(r.status, 409, "outside-roots stored directory rejects pre-dispatch");
+      const rb = await r.json();
+      assert.equal(rb.code, "TARGET_CONTEXT_UNAVAILABLE");
+      assert.equal(rb.jobId, undefined, "no job created");
+      assert.equal(rb.card.retryStatus, "rejected", "rejection recorded on card");
+      assert.equal(rb.card.retryJobId, null, "no retry job identity");
+      const q = await (await fetch(`${base}/api/sessions/${old}/queue`, { headers: auth })).json();
+      assert.equal(q.failedQueue.length, 1, "card retained for viewer");
+      assert.equal(q.failedQueue[0].jobId, card.jobId);
+      assert.equal(q.queue.length, 0, "nothing queued/dispatched");
+    } finally {
+      proc.kill("SIGTERM");
+      await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(3000).then(() => proc.kill("SIGKILL"))]);
+      rmSync(home2, { recursive: true, force: true });
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  });
+});

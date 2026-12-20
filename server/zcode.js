@@ -11,9 +11,9 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { AgentHostRegistry } from "./agent-host.mjs";
 import { RealtimeBus } from "./realtime.js";
@@ -165,16 +165,38 @@ function requestFingerprint({ text, sessionId, cwd, mode, model, reasoningLevel,
   });
 }
 
-/** Dot round7 P2: retry target directory is FAIL-CLOSED — only the
- *  server-resolved replacement session row counts. Missing row, lookup
- *  error, or no directory rejects; never fall back to card.cwd. */
-export function retryTargetDirectory(card, store) {
+/** Dot round7+8 P2: retry target directory is FAIL-CLOSED — only the
+ *  server-resolved replacement session row counts, and its stored
+ *  directory must itself validate: non-blank, absolute, existing
+ *  directory, canonical (realpath) inside an allowed root. Missing
+ *  row, lookup error, blank/relative/missing/outside-roots directory
+ *  all reject pre-dispatch; never fall back to card.cwd and never
+ *  remap an outside path into the workspace (safeCwd's relative-name
+ *  reinterpretation must not apply to a stored directory). */
+export function retryTargetDirectory(card, store, allowedRoots) {
   const fail = () => { throw Object.assign(new Error("replacement session directory unavailable — retry not sent"), { status: 409, code: "TARGET_CONTEXT_UNAVAILABLE" }); };
   if (!card?.replacementSessionId) fail();
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) fail();
   let repl;
   try { repl = store.get(card.replacementSessionId); } catch { fail(); }
-  if (!repl?.directory) fail();
-  return repl.directory;
+  const stored = repl?.directory;
+  if (typeof stored !== "string" || !stored.trim() || stored !== stored.trim()) fail();
+  if (!isAbsolute(stored)) fail();
+  let canonical;
+  try {
+    canonical = realpathSync(stored);
+    if (!statSync(canonical).isDirectory()) fail();
+  } catch (e) {
+    if (e?.code === "TARGET_CONTEXT_UNAVAILABLE") throw e;
+    fail();
+  }
+  const inside = allowedRoots.some((root) => {
+    let realRoot;
+    try { realRoot = realpathSync(String(root)); } catch { realRoot = resolve(String(root)); }
+    return canonical === realRoot || canonical.startsWith(realRoot + sep);
+  });
+  if (!inside) fail();
+  return canonical;
 }
 
 export class JobManager {
