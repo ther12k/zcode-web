@@ -18,7 +18,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
-import { activeAgentsSummary, bindTodoSnapshot, changedSummary, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
+import { activeAgentsSummary, bindTodoSnapshot, changedSummary, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
@@ -194,24 +194,30 @@ export function ChatPanel({
   // ZWUI-106: changed-files chip data (read-only git status; hidden when
   // the git API is disabled or the tree is clean — never fabricated).
   // Dot R1 P3: sequenced polls — no overlap, stale completions dropped.
+  // Dot R2 P3: each fetch is bounded (GIT_POLL_TIMEOUT_MS < interval) and
+  // aborted on cleanup, so a hung request recovers by the next tick
+  // instead of wedging the poll in-flight forever. Dot PR66 P3: the
+  // bound covers JSON body consumption too (fetchBoundedJson), so a
+  // headers-first/stalled-body response aborts at the same deadline
+  // and a session switch cancels the old body read, not just its result.
   useEffect(() => {
     const poll = gitPollRef.current;
     poll.supersede();
     setChanged(null);
+    const controller = new AbortController();
     const load = () => {
       if (document.visibilityState !== "visible") return;
       const seq = poll.begin();
       if (seq == null) return; // previous poll still in flight
       const token = localStorage.getItem("zcode-web-token") || "";
-      void fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
-        .then(async (r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      void fetchBoundedJson<{ entries?: { status: string; path: string }[]; stats?: { insertions: number; deletions: number } | null }>(fetch, `/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } }, GIT_POLL_TIMEOUT_MS, controller.signal)
         .then((j) => { if (poll.isCurrent(seq)) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
         .catch(() => { if (poll.isCurrent(seq)) setChanged(null); })
         .finally(() => poll.finish(seq));
     };
     load();
     const timer = setInterval(load, 15000);
-    return () => { poll.supersede(); clearInterval(timer); };
+    return () => { controller.abort(); poll.supersede(); clearInterval(timer); };
   }, [cwd, sessionId]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [history, setHistory] = useState<{ turns: TranscriptTurn[]; total: number; hasMore: boolean }>({ turns: [], total: 0, hasMore: false });
