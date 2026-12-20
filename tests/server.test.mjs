@@ -2914,3 +2914,77 @@ describe("Dot round8 stored retry directory handler", () => {
     }
   });
 });
+
+// Dot round9 P2: a held SQLite write lock must not freeze the event loop.
+// Main-thread opens use a tight busy bound (fail fast DB_BUSY -> 503), so
+// health/status/cancel stay responsive, and a realtime seed that fails
+// under the lock recovers by publishing the first live update.
+describe("Dot round9 held DB lock responsiveness", () => {
+  it("status/cancel/health answer during held lock; seed failure recovers with live update", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbDir = join(home, "cli", "db");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, "db.sqlite");
+    const seed = new DatabaseSync(dbPath, { timeout: 10000 });
+    seed.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
+      CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
+      CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
+    seed.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
+      .run("sess_lock_r9", "before lock", ws, Date.now(), Date.now());
+    seed.close();
+
+    const started = await chat({ text: "slowfirst lock responsiveness" });
+    const { jobId } = await started.json();
+    assert.ok(jobId);
+
+    const locker = new DatabaseSync(dbPath, { timeout: 10000 });
+    locker.exec("BEGIN EXCLUSIVE");
+    locker.prepare("UPDATE session SET title = 'during lock', time_updated = ? WHERE id = 'sess_lock_r9'").run(Date.now() + 1000);
+    const timed = async (fn) => { const t0 = Date.now(); const r = await fn(); return { r, ms: Date.now() - t0 }; };
+    let reader;
+    try {
+      const list = await timed(() => fetch(`${BASE}/api/sessions?cwd=${encodeURIComponent(ws)}`, { headers: auth }));
+      assert.ok(list.ms < 1500, `sessions list blocked ${list.ms}ms under held lock`);
+      assert.equal(list.r.status, 503);
+      assert.equal((await list.r.json()).code, "DB_BUSY");
+
+      const health = await timed(() => fetch(`${BASE}/api/health`, { headers: auth }));
+      assert.ok(health.ms < 1000, `health blocked ${health.ms}ms`);
+      assert.equal(health.r.status, 200);
+
+      const status = await timed(() => fetch(`${BASE}/api/jobs/${jobId}`, { headers: auth }));
+      assert.ok(status.ms < 1000, `job status blocked ${status.ms}ms`);
+      assert.equal(status.r.status, 200);
+
+      // subscribe while locked: seed fails fast, async retry keeps trying
+      const rt = await fetch(`${BASE}/api/realtime`, { headers: auth });
+      assert.equal(rt.status, 200);
+      reader = rt.body.getReader();
+
+      const cancel = await timed(() => fetch(`${BASE}/api/jobs/${jobId}/cancel`, { method: "POST", headers: auth }));
+      assert.ok(cancel.ms < 1000, `cancel blocked ${cancel.ms}ms`);
+      assert.ok(cancel.r.status < 300, `cancel status ${cancel.r.status}`);
+    } finally {
+      locker.exec("COMMIT");
+      locker.close();
+    }
+    // recovery: first live update after the failed seed is published
+    const dec = new TextDecoder();
+    let buf = "";
+    const deadline = Date.now() + 8000;
+    let recovered = false;
+    while (Date.now() < deadline && !recovered) {
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise((res) => setTimeout(() => res({ done: true }), deadline - Date.now())),
+      ]);
+      if (done && !value) break;
+      buf += dec.decode(value || new Uint8Array(), { stream: true });
+      if (buf.includes('"session.updated"') && buf.includes("sess_lock_r9")) recovered = true;
+    }
+    await reader.cancel().catch(() => {});
+    assert.ok(recovered, "session.updated published after seed recovery");
+    const list2 = await fetch(`${BASE}/api/sessions?cwd=${encodeURIComponent(ws)}`, { headers: auth });
+    assert.equal(list2.status, 200, "sessions list recovers after lock release");
+  });
+});

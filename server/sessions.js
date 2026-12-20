@@ -19,6 +19,15 @@ const ANALYTICS_TTL_MS = 10 * 60_000;
 // after a FAILED build, wait this long before letting a request trigger
 // another one (a missing/broken DB would otherwise be re-scanned per request)
 const ANALYTICS_ERROR_RETRY_MS = 30_000;
+// Dot round9: every main-thread SQLite open gets a TIGHT busy bound —
+// node:sqlite is synchronous, so a 5s lock-wait froze the whole event
+// loop (health/cancel/realtime all stalled behind a held CLI write lock).
+// 50ms absorbs ordinary writer bursts; a real held lock fails fast as
+// DB_BUSY and callers retry asynchronously (watcher) or answer 503 and
+// let the client's poll retry. The analytics WORKER keeps 5s — it runs
+// off the main thread, where waiting is free.
+export const DB_BUSY_TIMEOUT_MS = 50;
+const isBusy = (e) => /locked|busy/i.test(String(e?.message || e));
 
 // Compact artifact summary for a tool part (shape: CLI 0.16.5
 // {type:"tool", tool, callID, state:{status, input, output…}}).
@@ -135,15 +144,15 @@ export class SessionStore {
     }
     let db;
     try {
-      db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
+      db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: DB_BUSY_TIMEOUT_MS });
     } catch (openErr) {
       // readonly open can fail while the CLI holds a write lock in WAL edge
       // cases — retry through a normal connection before giving up
       try {
-        db = new DatabaseSync(this.dbPath, { timeout: 5000 });
-      } catch {
+        db = new DatabaseSync(this.dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
+      } catch (retryErr) {
         const e = new Error("session database could not be opened: " + openErr.message);
-        e.code = "DB_OPEN_FAILED";
+        e.code = isBusy(retryErr) || isBusy(openErr) ? "DB_BUSY" : "DB_OPEN_FAILED";
         throw e;
       }
     }
@@ -151,7 +160,7 @@ export class SessionStore {
       return db.prepare(sql).all(...params);
     } catch (sqlErr) {
       const e = new Error("session database query failed: " + sqlErr.message);
-      e.code = "DB_QUERY_FAILED";
+      e.code = isBusy(sqlErr) ? "DB_BUSY" : "DB_QUERY_FAILED";
       throw e;
     } finally {
       db.close();
@@ -653,7 +662,7 @@ export class ContentSearchIndex {
     if (!existsSync(this.sourceDbPath)) return null;
     if (!this.ready) {
       mkdirSync(dirname(this.dbPath), { recursive: true });
-      const db = new DatabaseSync(this.dbPath, { timeout: 5000 });
+      const db = new DatabaseSync(this.dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
       db.exec(`
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(text, session_id UNINDEXED, message_id UNINDEXED);
@@ -684,7 +693,7 @@ export class ContentSearchIndex {
     // ZWUI-059: a missing source DB is a normal condition (fresh install),
     // not a crash — report an empty index instead of throwing ENOENT.
     if (!existsSync(this.sourceDbPath)) return { indexedThrough: 0, total: 0 };
-    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true, timeout: 5000 });
+    const source = new DatabaseSync(this.sourceDbPath, { readOnly: true, timeout: DB_BUSY_TIMEOUT_MS });
     try {
       if (!this.#open()) return { indexedThrough: 0, total: 0 };
       const total = this.#maxSourceRowid(source);
@@ -746,7 +755,7 @@ export class ContentSearchIndex {
 // marks user-set titles with title_source='custom' (the schema's CHECK
 // allows default/first_input/generated/custom — 'user' violates it).
 export function renameSession(dbPath, sessionId, title) {
-  const db = new DatabaseSync(dbPath, { timeout: 5000 });
+  const db = new DatabaseSync(dbPath, { timeout: DB_BUSY_TIMEOUT_MS });
   try {
     const info = db
       .prepare("UPDATE session SET title = ?, title_source = 'custom', time_title_updated = ? WHERE id = ? AND id NOT LIKE 'sess_subagent_%'")

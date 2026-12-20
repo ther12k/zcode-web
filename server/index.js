@@ -759,7 +759,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { cwd: dir, sessions });
     } catch (e) {
       // ZWUI-018: real DB failures are 5xx with the reason — never an empty list
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -834,7 +834,7 @@ async function handleApi(req, res, url) {
         todos = store.todos(session.id);
       }
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
     return sendJson(res, 200, {
@@ -1446,7 +1446,7 @@ async function handleApi(req, res, url) {
       const sessions = store.recentUnder(abs, limit).map((s) => ({ ...s, active: sessionRunState(s.id, store.runInfo(s.id)).active, queueCount: jobs.queueForSession(s.id).length }));
       return sendJson(res, 200, { sessions });
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -1537,7 +1537,7 @@ async function handleApi(req, res, url) {
       }
       return sendJson(res, 200, { results });
     } catch (e) {
-      const status = e.code === "DB_MISSING" ? 503 : 500;
+      const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
     }
   }
@@ -1930,7 +1930,7 @@ async function handleApi(req, res, url) {
     // Seed the shared-store signature NOW (not on the 5s mtime tick): a
     // desktop write landing before the first tick would otherwise be
     // absorbed into the seed signature and never published live.
-    if (!storeSignature) checkStoreChanged();
+    checkStoreChanged();
     // data ping (not just a comment) so the client can show last-event age
     const heartbeat = setInterval(() => {
       try { res.write(`data: ${JSON.stringify({ kind: "ping", at: Date.now() })}\n\n`); } catch {}
@@ -2067,13 +2067,26 @@ const server = createServer(async (req, res) => {
 // refresh the sidebar/transcript live instead of on the 10-30s polls.
 let storeSignature = null;
 let storeMtime = 0;
+let storeSeedFailed = false; // a seed attempt failed: recovery must publish
+let storeRetryTimer = null;
+function scheduleStoreRetry() {
+  if (storeRetryTimer) return;
+  // async retry off the request path: the DB read itself is tight-bound
+  // (DB_BUSY_TIMEOUT_MS), so retrying here never blocks the event loop
+  storeRetryTimer = setTimeout(() => { storeRetryTimer = null; checkStoreChanged(); }, 250);
+  storeRetryTimer.unref();
+}
 function checkStoreChanged() {
-  if (!jobs.realtime.subscriberCount) { storeSignature = null; return; }
+  if (!jobs.realtime.subscriberCount) { storeSignature = null; storeSeedFailed = false; return; }
   let rows;
   try {
     rows = store.recent(ALLOWED_ROOTS, 50);
   } catch {
-    return; // DB missing/locked: next change retries, never crash the server
+    // DB missing/locked: fail fast (tight bound), retry asynchronously —
+    // a failed SEED must not absorb the first live update on recovery
+    if (!storeSignature) storeSeedFailed = true;
+    scheduleStoreRetry();
+    return;
   }
   const signature = new Map(rows.map((r) => [r.id, `${r.updatedAt}|${r.title || ""}`]));
   if (storeSignature) {
@@ -2083,6 +2096,11 @@ function checkStoreChanged() {
     if (changed.length) {
       jobs.realtime.publish("session.updated", { sessionIds: changed });
     }
+  } else if (storeSeedFailed) {
+    // seed recovered after a failure: whatever changed while we were
+    // blind is the first live update — publish it, don't absorb it
+    storeSeedFailed = false;
+    if (signature.size) jobs.realtime.publish("session.updated", { sessionIds: [...signature.keys()] });
   }
   storeSignature = signature;
 }
