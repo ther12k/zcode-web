@@ -22,7 +22,7 @@ async function seed() {
   const { DatabaseSync } = await import("node:sqlite");
   const dbDir = join(root, ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec("PRAGMA busy_timeout = 8000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);

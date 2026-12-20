@@ -19,7 +19,7 @@ async function seed() {
   const { mkdirSync } = await import("node:fs");
   const dbDir = join(root, ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec("PRAGMA busy_timeout = 8000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
@@ -155,7 +155,7 @@ test.describe("ZWUI-104 mobile", () => {
 
     // a turn written by another writer (desktop) into the shared store
     const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(join(root, ".e2e-home", "cli", "db", "db.sqlite"));
+    const db = new DatabaseSync(join(root, ".e2e-home", "cli", "db", "db.sqlite"), { timeout: 10000 });
     db.exec("PRAGMA busy_timeout = 8000");
     const now = Date.now();
     db.prepare("INSERT INTO message (id, session_id, data, sequence) VALUES (?,?,?,?)")

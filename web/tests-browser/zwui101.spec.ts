@@ -15,7 +15,7 @@ test("queued send chip visible + survives refresh (ZWUI-101)", async ({ page }) 
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(root, ".e2e-ws");
   const sid = "sess_queued_chip_000000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);

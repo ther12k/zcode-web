@@ -859,7 +859,7 @@ test("cancelled resumed session settles idle and survives reload", async ({ page
   const { fileURLToPath } = await import("node:url");
   const dbDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   for (const col of ["title_source", "time_title_updated"]) {
     try { db.exec(`ALTER TABLE session ADD COLUMN ${col} ${col === "title_source" ? "TEXT NOT NULL DEFAULT 'first_input'" : "INTEGER"}`); } catch { /* already present */ }
   }
@@ -892,7 +892,7 @@ test("cancelled resumed session settles idle and survives reload", async ({ page
   await expect(page.locator(".composer-hint")).not.toContainText("streaming in the Zcode app");
   // NOW poison the store the way a cancelled mid-stream turn looks, and
   // reload: the registry's terminal verdict must keep the session idle
-  const db2 = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db2 = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db2.prepare("UPDATE message SET data = ? WHERE id = 'msg_ri'")
     .run(JSON.stringify({ role: "assistant", time: { created: Date.now() - 60_000 } }));
   db2.close();
@@ -1419,7 +1419,7 @@ test("session options menu renames and pins the open session", async ({ page }) 
   const { fileURLToPath } = await import("node:url");
   const dbDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-home", "cli", "db");
   mkdirSync(dbDir, { recursive: true });
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   for (const col of ["title_source", "time_title_updated"]) {
     try { db.exec(`ALTER TABLE session ADD COLUMN ${col} ${col === "title_source" ? "TEXT NOT NULL DEFAULT 'first_input'" : "INTEGER"}`); } catch { /* already present */ }
   }
@@ -1621,7 +1621,7 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".e2e-ws");
   const sid = "sess_hidden_poll_000000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1629,7 +1629,7 @@ test("hidden tab keeps the polling loop alive for continued sync", async ({ page
   `);
   const dbFile = join(dbDir, "db.sqlite");
   const seedText = (text: string) => {
-    const conn = new DatabaseSync(dbFile);
+    const conn = new DatabaseSync(dbFile, { timeout: 10000 });
     conn.exec(`DELETE FROM part WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM message WHERE session_id = '${sid}'`);
     conn.exec(`DELETE FROM session WHERE id = '${sid}'`);

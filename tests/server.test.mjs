@@ -589,7 +589,7 @@ describe("SessionStore.transcript newest-parts window", async () => {
   it("returns the newest turns of a session past 2000 parts and excludes reasoning", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -643,7 +643,7 @@ describe("SessionStore.transcript hides CLI-internal messages", async () => {
   it("skips synthetic, model-only, hidden, and compaction-summary messages", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -695,7 +695,7 @@ describe("SessionStore.transcript timeline separators", async () => {
   it("emits model_change, compaction (deduped), fork and verification entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -765,7 +765,7 @@ describe("SessionStore turn durations + runActive", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function makeDb(dbPath) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -833,7 +833,7 @@ describe("SessionStore turn durations + runActive", async () => {
   it("workedMs treats a store without turn_usage (older CLI) as zero, never an error", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec("CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT)");
     db.close();
     const store = new SessionStore(dbPath);
@@ -843,7 +843,7 @@ describe("SessionStore turn durations + runActive", async () => {
   it("todos returns the checklist ordered by position and tolerates a missing table (ZWUI-078)", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE todo (session_id text not null, content text not null, status text not null, priority text not null, position integer not null, time_created integer not null, time_updated integer not null, primary key(session_id, position));
@@ -916,13 +916,13 @@ describe("SessionStore turn durations + runActive", async () => {
     insMsg.run("m4", "sess_ra", JSON.stringify({ role: "assistant", time: { created: now - 3000 } }), 3);
     assert.equal(store.runActive("sess_ra"), true);
     // stale uncompleted message (crashed run) → not busy
-    const db2 = new DatabaseSync(dbPath);
+    const db2 = new DatabaseSync(dbPath, { timeout: 10000 });
     db2.prepare("UPDATE message SET data = ? WHERE id = 'm4'")
       .run(JSON.stringify({ role: "assistant", time: { created: now - 12 * 3600_000 } }));
     db2.close();
     assert.equal(store.runActive("sess_ra"), false);
     // newest message is the user prompt (answer not started) → not busy
-    const db3 = new DatabaseSync(dbPath);
+    const db3 = new DatabaseSync(dbPath, { timeout: 10000 });
     db3.prepare("DELETE FROM message WHERE id = 'm4'").run();
     db3.close();
     assert.equal(store.runActive("sess_ra"), false);
@@ -956,7 +956,7 @@ describe("SessionStore.recent across roots", async () => {
   it("returns latest sessions across roots, newest first, bounded", () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-store2-"));
     const dbPath = join(dir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     `);
@@ -994,7 +994,7 @@ describe("ZPAR-001 & ZPAR-002: Canonical session directory & auth bootstrap", as
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
     const dbPath = join(dbDir, "db.sqlite");
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT, time_title_updated INTEGER,
         title_source TEXT NOT NULL DEFAULT 'first_input' CHECK(title_source IN ('default','first_input','generated','custom')));
@@ -1044,7 +1044,7 @@ describe("ZPAR-001 & ZPAR-002: Canonical session directory & auth bootstrap", as
       body: JSON.stringify({ title: "renamed properly" }),
     });
     assert.equal(rRenameOk.status, 200);
-    const dbCheck = new DatabaseSync(dbPath);
+    const dbCheck = new DatabaseSync(dbPath, { timeout: 10000 });
     const row = dbCheck.prepare("SELECT title, title_source FROM session WHERE id = 'sess_other'").get();
     dbCheck.close();
     assert.equal(row.title, "renamed properly");
@@ -1289,7 +1289,7 @@ describe("directory scope + analytics integrity", async () => {
   const dbPath = join(dir, "db.sqlite");
   const now = Date.now();
   {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1863,7 +1863,7 @@ describe("ZWUI-059 ContentSearchIndex", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function makeSourceDb(dbPath, dir) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -1932,7 +1932,7 @@ describe("SessionStore.transcript visible-message pagination", async () => {
   const { DatabaseSync } = await import("node:sqlite");
 
   function buildBigStore(dbPath) {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -2170,7 +2170,7 @@ describe("review follow-ups", () => {
     mkdirSync(proj, { recursive: true });
     mkdirSync(join(home2, "cli", "db"), { recursive: true });
     const sid = "sess_resume_verdict_000000000000000000000";
-    const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"));
+    const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -2352,7 +2352,7 @@ describe("session compact (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
       CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -2404,7 +2404,7 @@ describe("session fork route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`
       CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     `);
@@ -2452,7 +2452,7 @@ describe("workflow artifacts routes (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run(job.sessionId, "wf test", ws, Date.now(), Date.now());
@@ -2484,7 +2484,7 @@ describe("permission resolve route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run("sess_perm_route_probe", "perm route test", ws, Date.now(), Date.now());
@@ -2525,7 +2525,7 @@ describe("user input resolve route (prompt engine)", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const dbDir = join(home, "cli", "db");
     mkdirSync(dbDir, { recursive: true });
-    const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+    const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
     db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
     db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
       .run("sess_uinput_route_probe", "uinput route test", ws, Date.now(), Date.now());
@@ -2887,7 +2887,7 @@ describe("Dot round8 stored retry directory handler", () => {
       assert.ok(card.replacementSessionId, "card carries replacement session");
       // stored replacement directory points OUTSIDE allowed roots
       const { DatabaseSync } = await import("node:sqlite");
-      const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 5000 });
+      const db = new DatabaseSync(join(home2, "cli", "db", "db.sqlite"), { timeout: 10000 });
       db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);`);
       db.prepare("INSERT OR REPLACE INTO session (id, title, directory, time_created, time_updated) VALUES (?,?,?,?,?)")
         .run(card.replacementSessionId, "repl", "/etc", 1, Date.now());

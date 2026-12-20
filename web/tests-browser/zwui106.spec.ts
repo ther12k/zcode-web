@@ -17,7 +17,7 @@ test("SESSION_REPLACED failed card visible to viewer, restore fills composer (Do
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(root, ".e2e-ws");
   const sid = "sess_replaced_card_00000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`
     CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
@@ -88,7 +88,7 @@ test("failed card retry: disabled in flight, attachments preserved, retained on 
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(root, ".e2e-ws");
   const sid = "sess_replaced_retry_0000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
     CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
@@ -137,7 +137,7 @@ test("failed card retry rejection surfaces error, draft kept (Dot round6)", asyn
   mkdirSync(dbDir, { recursive: true });
   const wsRoot = join(root, ".e2e-ws");
   const sid = "sess_replaced_reject_000000000000000000000";
-  const db = new DatabaseSync(join(dbDir, "db.sqlite"));
+  const db = new DatabaseSync(join(dbDir, "db.sqlite"), { timeout: 10000 });
   db.exec(`CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, task_type TEXT);
     CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
     CREATE TABLE IF NOT EXISTS part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);`);
