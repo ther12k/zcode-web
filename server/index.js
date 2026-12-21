@@ -18,6 +18,7 @@ import { ContentSearchIndex, renameSession } from "./sessions.js";
 import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
 import { ShellManager, shellCapability } from "./shell.js";
+import { defaultReasoningLevel } from "./reasoning-default.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -459,7 +460,7 @@ function listModels({ withKeys = false } = {}) {
           out.push({
             ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
             model: modelId, displayName: modelId, isDefault: ref === main,
-            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: defaultReasoningLevel(modelId, levels) } : {}),
             ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
           });
         }
@@ -488,7 +489,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: defaultReasoningLevel(modelId, levels) } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),

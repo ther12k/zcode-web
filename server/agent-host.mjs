@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ProtocolClient } from "./protocol-client.mjs";
+import { defaultReasoningLevel } from "./reasoning-default.mjs";
 import { getPermissionRequestPreview } from "./permission-preview.mjs";
 
 const KIND_TO_API_TYPE = {
@@ -273,7 +274,11 @@ export class AgentHost {
     }
     for (const m of available) {
       const ref = m?.ref ? `${m.ref.providerId}/${m.ref.modelId}` : null;
-      const level = m?.reasoning?.defaultLevel ?? m?.reasoning?.levels?.[0]?.value;
+      const level = defaultReasoningLevel(
+        m?.ref?.modelId,
+        (m?.reasoning?.levels || []).map((l) => l?.value),
+        m?.reasoning?.defaultLevel ?? null,
+      );
       if (ref && level) levels.set(ref, level);
     }
   }

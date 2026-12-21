@@ -228,6 +228,7 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
             "deep-think-1": {},
             "exact-override": {},
             "custom-levels": { reasoning: { enabled: true, variants: ["alpha", "beta"] } },
+            "gpt-6.2-sol": { reasoning: { enabled: true, variants: ["low", "medium", "high", "max"] } },
           },
         },
       },
@@ -240,6 +241,8 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     assert.deepEqual(by["exact-override"].reasoningLevels, ["only"], "exact provider/model rule wins over patterns");
     assert.deepEqual(by["custom-levels"].reasoningLevels, ["alpha", "beta"], "personal variants override builtin");
     assert.equal(by["custom-levels"].defaultReasoningLevel, "alpha");
+    assert.equal(by["gpt-6.2-sol"].defaultReasoningLevel, "max", "sol defaults to max (Rizky 2026-12-21)");
+    assert.equal(by["deep-think-1"].defaultReasoningLevel, "high", "other models keep high default");
     // registry semantics: model ids match case-INSENSITIVELY
     writeFileSync(join(home, "cli", "config.json"), JSON.stringify({
       provider: { prov: { name: "Prov", kind: "openai-compatible", options: { apiKey: "k", baseURL: "https://example.invalid/v1" }, models: { "plain-1": {}, "Deep-Think-UP": {} } } },
