@@ -248,6 +248,31 @@ test("agent engine: resume path uses session/resume and model selection rides on
   }
 });
 
+// Dot PR68 R2 P3: the agent-engine wire shape for Sol — the endpoint-filled
+// "max" default and an explicit "high" must both ride on modelSelection
+// options, asserted from the fake agent-server frames (not the job record).
+test("agent engine: sol modelSelection carries max default and explicit high", async () => {
+  writeFileSync(scenarioFile, "plain");
+  const logFile = join(home, "sol-selection.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job } = mgr.start({ text: "sol max", sessionId: null, cwd: ROOT, mode: "build", model: "prov/gpt-6.2-sol", reasoningLevel: "max" });
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 15_000, "sol max done");
+    assert.equal(done.status, "succeeded");
+    const { job: job2 } = mgr.start({ text: "sol high", sessionId: job.sessionId, cwd: ROOT, mode: "build", model: "prov/gpt-6.2-sol", reasoningLevel: "high" });
+    await waitFor(() => job2.lines.find((l) => l.kind === "done"), 15_000, "sol high done");
+    const frames = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const sends = frames.filter((f) => f.method === "session/send");
+    assert.equal(sends.length, 2);
+    assert.deepEqual(sends[0].params.modelSelection, { providerId: "prov", modelId: "gpt-6.2-sol", options: { reasoningLevel: "max" } });
+    assert.deepEqual(sends[1].params.modelSelection, { providerId: "prov", modelId: "gpt-6.2-sol", options: { reasoningLevel: "high" } }, "explicit high wins on the agent wire");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
 test("agent engine: compact goes through strict resume + session/compact, busy sessions 409", async () => {
   writeFileSync(scenarioFile, "plain");
   const mgr = newManager();

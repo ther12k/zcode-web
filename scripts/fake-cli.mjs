@@ -84,7 +84,10 @@ const timer = (ms) => new Promise((r) => setTimeout(r, ms));
   if (firstDelay) await timer(firstDelay);
   emit("session.titleUpdated", { previousTitle: "", source: "first_input", title: prompt.slice(0, 40) });
   emit("turn.started", { turnNumber: 0, input: prompt });
-  emit("session.updated", { model: "fake/model", modelRef: { providerId: "fake", modelId: "model" }, toolCount: 0 });
+  // invocationModel echoes the ZCODE_MODEL env this process was launched
+  // with (model$level on the prompt path) so tests can assert the actual
+  // invocation, not just the job record (Dot PR68 R2 P3)
+  emit("session.updated", { model: "fake/model", modelRef: { providerId: "fake", modelId: "model" }, toolCount: 0, invocationModel: process.env.ZCODE_MODEL || null });
   emit("session.updated", { type: "model_request_started" });
   emit("model.streaming", { assistantMessageId: "m1", delta: "", done: false, kind: "start" });
   emit("model.streaming", { assistantMessageId: "m1", delta: "", done: false, kind: "reasoning_delta" });
