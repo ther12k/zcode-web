@@ -178,7 +178,8 @@ export function ChatPanel({
   const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
   // right rail) — running vs finished chips, polled while visible
-  const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
+  const [subagentSnap, setSubagentSnap] = useState<{ sessionId: string; list: NonNullable<SessionInfo["subagents"]> } | null>(null);
+  const subagents = subagentSnap && subagentSnap.sessionId === sessionId ? subagentSnap.list : [];
   const [openSubagent, setOpenSubagent] = useState<string | null>(null);
   const [subagentResult, setSubagentResult] = useState("");
   const subagentReqRef = useRef(0);
@@ -484,15 +485,16 @@ export function ChatPanel({
         // merge by turn id (no reload flash); a locally-attached run's own
         // stream is fresher, so only merge when this view isn't streaming
         if (!localBusyRef.current) setSyncTick((t) => t + 1);
-        void client.session(sessionId, 1, 0).then((d) => setSubagents(d.session.subagents || [])).catch(() => {});
+        const sid = sessionId; void client.session(sid, 1, 0).then((d) => { if (activeSessionRef.current === sid) setSubagentSnap({ sessionId: sid, list: d.session.subagents || [] }); }).catch(() => {});
       }
     });
   }, [sessionId, client]);
 
   useEffect(() => {
-    if (!sessionId) { setSubagents([]); return; }
+    subagentReqRef.current += 1; setOpenSubagent(null); setSubagentResult("");
+    if (!sessionId) { setSubagentSnap(null); return; }
     let alive = true;
-    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagents(d.session.subagents || []); }).catch(() => {}); };
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagentSnap({ sessionId, list: d.session.subagents || [] }); }).catch(() => {}); };
     tick();
     const t = setInterval(tick, 5000);
     return () => { alive = false; clearInterval(t); };
