@@ -1104,7 +1104,22 @@ export function App() {
 
 function TokenPrompt({ onSubmit, isInvalid }: { onSubmit: (t: string) => void; isInvalid?: boolean }) {
   const [v, setV] = useState("");
+  const [pairCode, setPairCode] = useState("");
+  const [pairError, setPairError] = useState("");
+  const [pairing, setPairing] = useState(false);
   const [reveal, setReveal] = useState(false);
+  async function submitPairCode(e: React.FormEvent) {
+    e.preventDefault();
+    setPairing(true); setPairError("");
+    try {
+      const r = await fetch("/api/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: pairCode }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.token) throw new Error(j.error || "Pairing code invalid or expired");
+      onSubmit(j.token);
+    } catch (err) {
+      setPairError(err instanceof Error ? err.message : "Pairing failed");
+    } finally { setPairing(false); }
+  }
   return (
     <div className="modal-backdrop">
       <div className="dialog" role="dialog" aria-modal="true" aria-label="Access token required">
@@ -1146,6 +1161,17 @@ function TokenPrompt({ onSubmit, isInvalid }: { onSubmit: (t: string) => void; i
             <button className="primary-button" disabled={!v.trim()}>
               <CheckCircle2 size={13} />{isInvalid ? "Try again" : "Unlock"}
             </button>
+          </div>
+        </form>
+        <form onSubmit={submitPairCode}>
+          <div className="dialog-body">
+            <label className="field-label" htmlFor="pair-code-input">Pairing code</label>
+            <input id="pair-code-input" className="text-field mono" value={pairCode} onChange={(e) => setPairCode(e.target.value.toUpperCase())} placeholder="ABCD-EFGH" autoComplete="one-time-code" spellCheck={false} />
+            {pairError && <p className="muted" role="alert">{pairError}</p>}
+          </div>
+          <div className="dialog-footer">
+            <span className="muted">One-time code · expires in 5 minutes</span>
+            <button className="secondary-button" disabled={!pairCode.trim() || pairing}>{pairing ? "Pairing…" : "Pair this browser"}</button>
           </div>
         </form>
       </div>

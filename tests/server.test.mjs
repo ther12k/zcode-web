@@ -201,6 +201,19 @@ describe("auth", () => {
     const r = await fetch(`${BASE}/api/config`, { headers: { authorization: "Bearer nope" } });
     assert.equal(r.status, 401);
   });
+  it("pairing code is single-use and returns the token only once", async () => {
+    const issued = await fetch(`${BASE}/api/pairing-code`, { method: "POST", headers: auth });
+    assert.equal(issued.status, 200);
+    const { code } = await issued.json();
+    assert.match(code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    const wrong = await fetch(`${BASE}/api/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: "ZZZZ-ZZZZ" }) });
+    assert.equal(wrong.status, 401);
+    const paired = await fetch(`${BASE}/api/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code.toLowerCase() }) });
+    assert.equal(paired.status, 200);
+    assert.equal((await paired.json()).token, TOKEN);
+    const replay = await fetch(`${BASE}/api/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
+    assert.equal(replay.status, 401);
+  });
   it("SSE rejects the legacy ?token= mechanism", async () => {
     const r = await fetch(`${BASE}/api/events/00000000-0000-0000-0000-000000000000?token=${TOKEN}`);
     assert.equal(r.status, 401);

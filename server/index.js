@@ -3,7 +3,7 @@
 // the ZCode CLI headless (see server/zcode.js).
 
 import { createServer } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, watch, writeFileSync } from "node:fs";
@@ -176,6 +176,27 @@ function readBody(req, limit = 512 * 1024) {
     req.on("end", onEnd);
     req.on("error", onError);
   });
+}
+
+// One-time pairing codes let a new browser (phone) obtain the bearer token
+// without the token travelling through chat/email. Only the hash is kept,
+// codes expire in 5 minutes, allow 5 attempts, and are consumed on use.
+let pairingCode = null; // { hash: Buffer, exp: number, attempts: number }
+const normalizePairingCode = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const hashPairingCode = (v) => createHash("sha256").update(normalizePairingCode(v)).digest();
+function issuePairingCode() {
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const bytes = randomBytes(8);
+  const raw = [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+  pairingCode = { hash: hashPairingCode(raw), exp: Date.now() + 5 * 60_000, attempts: 0 };
+  return { code: `${raw.slice(0, 4)}-${raw.slice(4)}`, expiresAt: pairingCode.exp };
+}
+function redeemPairingCode(input) {
+  if (!pairingCode || pairingCode.exp <= Date.now()) { pairingCode = null; return false; }
+  pairingCode.attempts += 1;
+  const ok = timingSafeEqual(hashPairingCode(input), pairingCode.hash);
+  if (ok || pairingCode.attempts >= 5) pairingCode = null;
+  return ok;
 }
 
 function isAuthorized(req) {
@@ -694,6 +715,19 @@ async function handleApi(req, res, url) {
       // must be visible to an operator, not inferred from the page they get
       ui: uiStatus(),
     });
+  }
+
+  if (route === "/api/pairing-code" && req.method === "POST") {
+    if (!TOKEN) return sendJson(res, 400, { error: "pairing is only needed when auth is enabled" });
+    return sendJson(res, 200, issuePairingCode());
+  }
+
+  if (route === "/api/pair" && req.method === "POST") {
+    const body = JSON.parse(await readBody(req, 4096));
+    if (!TOKEN || !redeemPairingCode(body.code)) {
+      return sendJson(res, 401, { error: "pairing code invalid or expired" });
+    }
+    return sendJson(res, 200, { token: TOKEN });
   }
 
   if (route === "/api/config") {
@@ -2072,7 +2106,8 @@ const server = createServer(async (req, res) => {
       }
       // SSE authenticates inside handleApi (bearer OR short-lived ticket)
       const isSse = (/^\/api\/events\/[0-9a-f-]+$/.test(url.pathname) || url.pathname === "/api/realtime" || /^\/api\/shells\/[0-9a-f-]+\/stream$/.test(url.pathname)) && req.method === "GET";
-      if (!isSse && !isAuthorized(req)) return sendJson(res, 401, { error: "unauthorized" });
+      const isPair = url.pathname === "/api/pair" && req.method === "POST";
+      if (!isSse && !isPair && !isAuthorized(req)) return sendJson(res, 401, { error: "unauthorized" });
       return await handleApi(req, res, url);
     }
     if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
