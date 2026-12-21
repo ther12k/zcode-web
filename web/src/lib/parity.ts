@@ -197,7 +197,7 @@ export function subagentDetailRows(a: SubagentInfo, now: number): { label: strin
   if (a.agentType) rows.push({ label: "Agent", value: a.agentType });
   if (a.model) rows.push({ label: "Model", value: a.model });
   if (a.title && a.title !== a.label) rows.push({ label: "Task", value: a.title });
-  if (a.createdAt) rows.push({ label: "Running for", value: dur(now - a.createdAt) });
+  if (a.createdAt && (a.status === "running" || a.status === "in_progress")) rows.push({ label: "Running for", value: dur(now - a.createdAt) });
   if (a.workedMs) rows.push({ label: "Worked", value: dur(a.workedMs) });
   if (a.lastTool) rows.push({ label: "Latest tool", value: a.lastToolStatus ? `${a.lastTool} (${a.lastToolStatus})` : a.lastTool });
   if (a.updatedAt) rows.push({ label: "Updated", value: `${dur(now - a.updatedAt)} ago` });

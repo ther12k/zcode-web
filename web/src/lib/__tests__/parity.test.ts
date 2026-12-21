@@ -234,5 +234,6 @@ describe("subagentDetailRows", () => {
     expect(rows).toContainEqual({ label: "Latest tool", value: "Bash (running)" });
     expect(rows).toContainEqual({ label: "Worked", value: "1m 5s" });
     expect(subagentDetailRows({ id: "s2", status: "completed" }, 0)).toEqual([{ label: "Status", value: "completed" }]);
+    expect(subagentDetailRows({ id: "s3", status: "completed", createdAt: 0 }, 100000).some((r) => r.label === "Running for")).toBe(false);
   });
 });

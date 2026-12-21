@@ -181,6 +181,7 @@ export function ChatPanel({
   const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
   const [openSubagent, setOpenSubagent] = useState<string | null>(null);
   const [subagentResult, setSubagentResult] = useState("");
+  const subagentReqRef = useRef(0);
   // ZWUI-106 desktop parity strip data — session-store todos + git status.
   // Dot R1 P2: the todo snapshot AND its expanded state are bound to the
   // active session; a switch/delayed/failed/no-session state shows nothing
@@ -2020,11 +2021,12 @@ export function ChatPanel({
                 className={`subagent-chip ${running ? "is-running" : "is-done"}`}
                 title={`${a.status}${a.model ? ` · ${a.model}` : ""} — click for detail`}
                 onClick={() => {
-                  if (open) { setOpenSubagent(null); return; }
+                  const req = ++subagentReqRef.current;
+                  if (open) { setOpenSubagent(null); setSubagentResult(""); return; }
                   setOpenSubagent(a.id); setSubagentResult("Memuat hasil…");
                   client.session(a.id, 5, 0)
-                    .then((d) => setSubagentResult(d.transcript.map((t) => t.text).filter(Boolean).join("\n\n").slice(-2000) || "(belum ada hasil)"))
-                    .catch((e) => setSubagentResult(String(e)));
+                    .then((d) => { if (subagentReqRef.current === req) setSubagentResult(d.transcript.map((t) => t.text).filter(Boolean).join("\n\n").slice(-2000) || "(belum ada hasil)"); })
+                    .catch((e) => { if (subagentReqRef.current === req) setSubagentResult(String(e)); });
                 }}>
                 {running ? <LoaderCircle size={11} className="spin" /> : <Check size={11} />}
                 <span className="subagent-chip-label">{a.label || a.title || a.agentType || a.id}</span>
