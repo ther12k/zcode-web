@@ -1,6 +1,6 @@
 // ZWUI-106 desktop-parity helpers — pure, data-only summaries. Every value
 // here derives from real session-store / git data; nothing is fabricated.
-import type { TodoItem } from "../api/client";
+import type { SubagentInfo, TodoItem } from "../api/client";
 
 export type TodoSummary = { done: number; total: number; inProgress: number; label: string };
 
@@ -181,4 +181,25 @@ export function groupByDay<T extends { updatedAt: number }>(
   return order
     .map((bucket) => ({ bucket, rows: rows.filter((r) => dayBucket(r.updatedAt, now) === bucket) }))
     .filter((g) => g.rows.length > 0);
+}
+
+/** Detail rows for a clicked subagent chip — real store fields only;
+ *  missing fields are omitted, never invented. */
+export function subagentDetailRows(a: SubagentInfo, now: number): { label: string; value: string }[] {
+  const rows: { label: string; value: string }[] = [];
+  const dur = (ms: number) => {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+  };
+  rows.push({ label: "Status", value: a.phase ? `${a.status} · ${a.phase}` : a.status });
+  if (a.agentType) rows.push({ label: "Agent", value: a.agentType });
+  if (a.model) rows.push({ label: "Model", value: a.model });
+  if (a.title && a.title !== a.label) rows.push({ label: "Task", value: a.title });
+  if (a.createdAt) rows.push({ label: "Running for", value: dur(now - a.createdAt) });
+  if (a.workedMs) rows.push({ label: "Worked", value: dur(a.workedMs) });
+  if (a.lastTool) rows.push({ label: "Latest tool", value: a.lastToolStatus ? `${a.lastTool} (${a.lastToolStatus})` : a.lastTool });
+  if (a.updatedAt) rows.push({ label: "Updated", value: `${dur(now - a.updatedAt)} ago` });
+  return rows;
 }
