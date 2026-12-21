@@ -237,12 +237,25 @@ export class SessionStore {
   }
 
   subagents(sessionId) {
+    const base = `SELECT l.child_session_id AS id, l.label, l.agent_type AS agentType, l.model, l.status, l.phase, s.title, l.time_updated AS updatedAt
+           FROM session_task_link l LEFT JOIN session s ON s.id = l.child_session_id
+          WHERE l.parent_session_id = ? ORDER BY l.time_updated DESC LIMIT 50`;
     try {
+      // Enriched detail for the clickable subagent chip: real store data
+      // only (child created, completed-turn worked time, latest tool).
       return this.query(
-        `SELECT l.child_session_id AS id, l.label, l.agent_type AS agentType, l.model, l.status, l.phase, s.title, l.time_updated AS updatedAt
+        `SELECT l.child_session_id AS id, l.label, l.agent_type AS agentType, l.model, l.status, l.phase, s.title,
+                l.time_updated AS updatedAt, s.time_created AS createdAt,
+                (SELECT COALESCE(SUM(duration_ms),0) FROM turn_usage WHERE session_id = l.child_session_id) AS workedMs,
+                (SELECT json_extract(data, '$.tool') FROM part WHERE session_id = l.child_session_id
+                  AND json_extract(data, '$.type') = 'tool' ORDER BY time_created DESC LIMIT 1) AS lastTool,
+                (SELECT json_extract(data, '$.state.status') FROM part WHERE session_id = l.child_session_id
+                  AND json_extract(data, '$.type') = 'tool' ORDER BY time_created DESC LIMIT 1) AS lastToolStatus
            FROM session_task_link l LEFT JOIN session s ON s.id = l.child_session_id
           WHERE l.parent_session_id = ? ORDER BY l.time_updated DESC LIMIT 50`, [sessionId]);
-    } catch { return []; }
+    } catch {
+      try { return this.query(base, [sessionId]); } catch { return []; }
+    }
   }
 
   // Goal/target for a session (real CLI data from session_target).

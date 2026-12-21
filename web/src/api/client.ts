@@ -143,6 +143,11 @@ export type ProjectRoots = { roots: { path: string; projects: string[] }[] };
 export type SkillInfo = { name: string; description: string; scope: string };
 export type CommandInfo = { name: string; description: string; scope: string };
 
+export type SubagentInfo = {
+  id: string; label?: string; agentType?: string; model?: string; status: string;
+  phase?: string; title?: string; updatedAt?: number; createdAt?: number;
+  workedMs?: number; lastTool?: string; lastToolStatus?: string;
+};
 export type SessionInfo = {
   id: string;
   title: string;
@@ -150,7 +155,7 @@ export type SessionInfo = {
   taskType?: string;
   createdAt: number;
   updatedAt: number;
-  subagents?: { id: string; label?: string; agentType?: string; model?: string; status: string; phase?: string; title?: string }[];
+  subagents?: SubagentInfo[];
   lastModel?: { providerId: string; modelId: string; variant?: string; mode?: string } | null;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
   /** ZWUI-104: server-queued sends waiting on this session (sidebar badge) */

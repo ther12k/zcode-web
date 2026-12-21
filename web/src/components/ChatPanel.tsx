@@ -18,7 +18,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
-import { activeAgentsSummary, bindTodoSnapshot, changedSummary, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
+import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
@@ -178,7 +178,11 @@ export function ChatPanel({
   const [editingQueued, setEditingQueued] = useState<{ jobId: string; text: string } | null>(null);
   // ZWUI-103: sub-agents distinct in the chat itself (mobile has no
   // right rail) — running vs finished chips, polled while visible
-  const [subagents, setSubagents] = useState<NonNullable<SessionInfo["subagents"]>>([]);
+  const [subagentSnap, setSubagentSnap] = useState<{ sessionId: string; list: NonNullable<SessionInfo["subagents"]> } | null>(null);
+  const subagents = subagentSnap && subagentSnap.sessionId === sessionId ? subagentSnap.list : [];
+  const [openSubagent, setOpenSubagent] = useState<string | null>(null);
+  const [subagentResult, setSubagentResult] = useState("");
+  const subagentReqRef = useRef(0);
   // ZWUI-106 desktop parity strip data — session-store todos + git status.
   // Dot R1 P2: the todo snapshot AND its expanded state are bound to the
   // active session; a switch/delayed/failed/no-session state shows nothing
@@ -481,15 +485,16 @@ export function ChatPanel({
         // merge by turn id (no reload flash); a locally-attached run's own
         // stream is fresher, so only merge when this view isn't streaming
         if (!localBusyRef.current) setSyncTick((t) => t + 1);
-        void client.session(sessionId, 1, 0).then((d) => setSubagents(d.session.subagents || [])).catch(() => {});
+        const sid = sessionId; void client.session(sid, 1, 0).then((d) => { if (activeSessionRef.current === sid) setSubagentSnap({ sessionId: sid, list: d.session.subagents || [] }); }).catch(() => {});
       }
     });
   }, [sessionId, client]);
 
   useEffect(() => {
-    if (!sessionId) { setSubagents([]); return; }
+    subagentReqRef.current += 1; setOpenSubagent(null); setSubagentResult("");
+    if (!sessionId) { setSubagentSnap(null); return; }
     let alive = true;
-    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagents(d.session.subagents || []); }).catch(() => {}); };
+    const tick = () => { if (document.visibilityState !== "visible") return; void client.session(sessionId, 1, 0).then((d) => { if (alive) setSubagentSnap({ sessionId, list: d.session.subagents || [] }); }).catch(() => {}); };
     tick();
     const t = setInterval(tick, 5000);
     return () => { alive = false; clearInterval(t); };
@@ -2012,14 +2017,39 @@ export function ChatPanel({
           <span className="subagent-strip-label"><Bot size={12} />Agents</span>
           {subagents.map((a) => {
             const running = a.status === "running" || a.status === "in_progress";
+            const open = openSubagent === a.id;
             return (
-              <span key={a.id} className={`subagent-chip ${running ? "is-running" : "is-done"}`} title={`${a.status}${a.model ? ` · ${a.model}` : ""}`}>
+              <button type="button" key={a.id} aria-expanded={open}
+                className={`subagent-chip ${running ? "is-running" : "is-done"}`}
+                title={`${a.status}${a.model ? ` · ${a.model}` : ""} — click for detail`}
+                onClick={() => {
+                  const req = ++subagentReqRef.current;
+                  if (open) { setOpenSubagent(null); setSubagentResult(""); return; }
+                  setOpenSubagent(a.id); setSubagentResult("Memuat hasil…");
+                  client.session(a.id, 5, 0)
+                    .then((d) => { if (subagentReqRef.current === req) setSubagentResult(d.transcript.map((t) => t.text).filter(Boolean).join("\n\n").slice(-2000) || "(belum ada hasil)"); })
+                    .catch((e) => { if (subagentReqRef.current === req) setSubagentResult(String(e)); });
+                }}>
                 {running ? <LoaderCircle size={11} className="spin" /> : <Check size={11} />}
                 <span className="subagent-chip-label">{a.label || a.title || a.agentType || a.id}</span>
                 <span className="subagent-chip-status">{running ? "working" : a.status}</span>
-              </span>
+                <ChevronDown size={11} />
+              </button>
             );
           })}
+          {(() => {
+            const a = subagents.find((x) => x.id === openSubagent);
+            if (!a) return null;
+            return (
+              <div className="subagent-detail" role="region" aria-label="Subagent detail">
+                <strong>{a.label || a.title || a.agentType || a.id}</strong>
+                <dl>{subagentDetailRows(a, Date.now()).map((r) => (
+                  <div key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></div>
+                ))}</dl>
+                <pre>{subagentResult}</pre>
+              </div>
+            );
+          })()}
         </div>
       )}
       <div className="composer-zone">

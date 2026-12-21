@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { activeAgentsSummary, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
+import { activeAgentsSummary, subagentDetailRows, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
 
 describe("ZWUI-106 parity summaries", () => {
   it("todo chip label mirrors desktop In progress x/y", () => {
@@ -225,4 +225,16 @@ describe("ZWUI-106 parity summaries", () => {
     }
   });
 
+});
+
+describe("subagentDetailRows", () => {
+  it("shows real fields, omits missing", () => {
+    const rows = subagentDetailRows({ id: "s1", status: "running", phase: "tool", agentType: "explore", model: "m1", createdAt: 0, workedMs: 65000, lastTool: "Bash", lastToolStatus: "running", updatedAt: 95000 }, 100000);
+    expect(rows).toContainEqual({ label: "Status", value: "running · tool" });
+    expect(rows).toContainEqual({ label: "Latest tool", value: "Bash (running)" });
+    expect(rows).toContainEqual({ label: "Worked", value: "1m 5s" });
+    expect(subagentDetailRows({ id: "s2", status: "completed" }, 0)).toEqual([{ label: "Status", value: "completed" }]);
+    expect(subagentDetailRows({ id: "s4", status: "running", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(true);
+    expect(subagentDetailRows({ id: "s3", status: "completed", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(false);
+  });
 });
