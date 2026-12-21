@@ -1322,6 +1322,12 @@ async function handleApi(req, res, url) {
     } else if (modelEntry?.reasoningLevels?.length === 1) {
       // single-level models resolve without an explicit choice
       reasoningLevel = "";
+    } else if (modelEntry?.defaultReasoningLevel === "max" && /gpt-6\.2-sol/i.test(modelEntry.model || "")) {
+      // Dot R1 P2: fill the Sol max default at the send endpoint so BOTH
+      // launch paths carry it — AgentHost (no attachment) and the CLI
+      // prompt path (attachments, ZCODE_MODEL=model$max). An explicit
+      // choice above always wins; other models keep the omitted behavior.
+      reasoningLevel = "max";
     }
     const attachments = [];
     // attachments must be files previously uploaded to the uploads dir

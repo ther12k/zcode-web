@@ -272,6 +272,47 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     assert.equal(ok.status, 202);
   });
 
+  // Dot R1 P2 (PR68): omitted reasoningLevel for gpt-6.2-sol must be
+  // filled with "max" at the send endpoint so both launch paths carry it
+  // (AgentHost no-attachment + CLI prompt with attachment); an explicit
+  // "high" always wins.
+  it("fills sol max default on send when omitted, both paths, explicit high wins", async () => {
+    mkdirSync(join(home, "cli"), { recursive: true });
+    writeFileSync(join(home, "cli", "config.json"), JSON.stringify({
+      provider: {
+        prov: {
+          name: "Prov", kind: "openai-compatible",
+          options: { apiKey: "k", baseURL: "https://example.invalid/v1" },
+          models: { "gpt-6.2-sol": { reasoning: { enabled: true, variants: ["low", "medium", "high", "max"] } } },
+        },
+      },
+    }));
+    const sendAndLevel = async (extra) => {
+      const r = await fetch(`${BASE}/api/chat`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ text: "sol default probe", cwd: ws, mode: "plan", model: "prov/gpt-6.2-sol", ...extra }),
+      });
+      assert.equal(r.status, 202);
+      const { jobId } = await r.json();
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const j = await (await fetch(`${BASE}/api/jobs/${jobId}`, { headers: auth })).json();
+        if (["succeeded", "failed", "cancelled", "timeout"].includes(j.status)) return j.reasoningLevel;
+        if (Date.now() > deadline) throw new Error("sol probe job did not settle");
+        await new Promise((res) => setTimeout(res, 100));
+      }
+    };
+    assert.equal(await sendAndLevel({}), "max", "omitted, no attachment (AgentHost path)");
+    const up = await fetch(`${BASE}/api/upload`, {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ name: "sol.txt", data: Buffer.from("sol").toString("base64") }),
+    });
+    const { path } = await up.json();
+    assert.equal(await sendAndLevel({ attachments: [path] }), "max", "omitted, with attachment (CLI prompt path)");
+    assert.equal(await sendAndLevel({ reasoningLevel: "high" }), "high", "explicit high wins over the default");
+  });
+
   // Dot round1 P2: an unsupported mode is rejected, never silently coerced
   // to Build; an omitted mode falls back to the safe plan mode.
   it("rejects unsupported mode and defaults omitted mode to plan, never build", async () => {
