@@ -442,7 +442,9 @@ export function App() {
         .then(async (cap) => {
           if (!alive) return;
           if (cap === "unknown") {
+            // fast bounded retry, then slow TTL fallback — never exit
             if (retriesLeft > 0) schedule(GIT_CAPABILITY_UNKNOWN_RETRY_MS, retriesLeft - 1);
+            else schedule(GIT_CAPABILITY_TTL_MS, 3);
             return;
           }
           if (cap === "disabled") { setGitScope(null); schedule(gitCapabilityRetryDelayMs(token), 3); return; }
@@ -461,7 +463,13 @@ export function App() {
           // if a rollout disables git (probe first, no status spam)
           schedule(GIT_CAPABILITY_TTL_MS, 3);
         })
-        .catch(() => {});
+        .catch(() => {
+          // transient network rejection must not kill the refresh
+          // chain: bounded fast retry, then periodic TTL fallback
+          if (!alive) return;
+          if (retriesLeft > 0) schedule(GIT_CAPABILITY_UNKNOWN_RETRY_MS, retriesLeft - 1);
+          else schedule(GIT_CAPABILITY_TTL_MS, 3);
+        });
     };
     attempt(3);
     return () => { alive = false; if (retryTimer) clearTimeout(retryTimer); };

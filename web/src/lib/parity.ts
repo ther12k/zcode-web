@@ -129,7 +129,7 @@ export async function fetchBoundedJson<T>(
  *  polling /api/git/status into a 403 on deployments where
  *  ZCODE_ENABLE_GIT is off. Answers are cached per token for a BOUNDED
  *  TTL (Dot PR70 P2): a config rollout/restart with an existing tab
- *  and the same token is picked up within GIT_CAPABILITY_TTL_MS in
+ *  and the same token is picked up within GIT_CAPABILITY_TTL_MS (+ consumer cadence) in
  *  both directions (enabled->disabled and disabled->enabled), and a
  *  status 403 invalidates the cache and re-probes once immediately
  *  (handleGitStatusForbidden) so the poll never logs repeated 403s.
@@ -177,7 +177,7 @@ export function gitEnabled(fetchFn: typeof fetch, token: string, now: number = D
  *  rollout): the next gitEnabled call re-probes immediately. */
 /** Ms until the cached answer for token expires (0 if none/expired).
  *  Consumers schedule re-probe by THIS, not a fresh full TTL, so UI
- *  recovery after a rollout is bounded by one TTL from the probe —
+ *  recovery after a rollout is bounded by one TTL from the probe plus the consumer's own poll cadence (ChatPanel 15s; App schedules at expiry) —
  *  late consumption of a cached disabled answer cannot stack delays. */
 export function gitCapabilityRetryDelayMs(token: string, now: number = Date.now()): number {
   const cached = gitCapabilityCache.get(token);
