@@ -125,35 +125,65 @@ export async function fetchBoundedJson<T>(
   });
 }
 
-/** Git capability discovery: ask /api/git/capability once per token
- *  instead of polling /api/git/status into a 403 on deployments where
- *  ZCODE_ENABLE_GIT is off. Only a definitive answer is cached — a
- *  network/auth failure returns false for this call but is retried on
- *  the next mount, so a transient error never hides git for the tab's
- *  lifetime. An old server without the endpoint (404) reads disabled. */
+/** Git capability discovery: ask /api/git/capability instead of
+ *  polling /api/git/status into a 403 on deployments where
+ *  ZCODE_ENABLE_GIT is off. Answers are cached per token for a BOUNDED
+ *  TTL (Dot PR70 P2): a config rollout/restart with an existing tab
+ *  and the same token is picked up within GIT_CAPABILITY_TTL_MS in
+ *  both directions (enabled->disabled and disabled->enabled), and a
+ *  status 403 invalidates the cache and re-probes once immediately
+ *  (handleGitStatusForbidden) so the poll never logs repeated 403s.
+ *  A transient failure is "unknown", shared by concurrent callers and
+ *  retried after a short bounded window — never latched disabled.
+ *  404 (pre-capability server) reads disabled: this assumes the web
+ *  bundle and server are deployed as a paired version; a legacy
+ *  server with git enabled but no capability endpoint would read
+ *  disabled until upgraded (documented paired-version assumption). */
 export type GitCapability = "enabled" | "disabled" | "unknown";
-const gitCapabilityCache = new Map<string, Promise<GitCapability>>();
-export function gitEnabled(fetchFn: typeof fetch, token: string): Promise<GitCapability> {
+export const GIT_CAPABILITY_TTL_MS = 60_000;
+export const GIT_CAPABILITY_UNKNOWN_RETRY_MS = 5_000;
+const gitCapabilityCache = new Map<string, { probe: Promise<GitCapability>; expiresAt: number }>();
+export function gitEnabled(fetchFn: typeof fetch, token: string, now: number = Date.now()): Promise<GitCapability> {
   const cached = gitCapabilityCache.get(token);
-  if (cached) return cached;
-  const probe = (async (): Promise<GitCapability> => {
-    try {
-      const j = await fetchBoundedJson<{ enabled?: boolean }>(
-        fetchFn, "/api/git/capability",
-        { headers: { authorization: `Bearer ${token}` } },
-        GIT_POLL_TIMEOUT_MS,
-      );
-      return j.enabled === true ? "enabled" : "disabled";
-    } catch (e) {
-      // 404 = pre-capability server: definitively no git API to poll.
-      if (e instanceof Error && e.message === "404") return "disabled";
-      // transient: NOT disabled — callers must retry, never latch off
-      gitCapabilityCache.delete(token);
-      return "unknown";
-    }
-  })();
-  gitCapabilityCache.set(token, probe);
-  return probe;
+  if (cached && now < cached.expiresAt) return cached.probe;
+  let entry!: { probe: Promise<GitCapability>; expiresAt: number };
+  entry = {
+    expiresAt: Number.POSITIVE_INFINITY, // in-flight: share one probe
+    probe: (async (): Promise<GitCapability> => {
+      try {
+        const j = await fetchBoundedJson<{ enabled?: boolean }>(
+          fetchFn, "/api/git/capability",
+          { headers: { authorization: `Bearer ${token}` } },
+          GIT_POLL_TIMEOUT_MS,
+        );
+        entry.expiresAt = Date.now() + GIT_CAPABILITY_TTL_MS;
+        return j.enabled === true ? "enabled" : "disabled";
+      } catch (e) {
+        // 404 = pre-capability server (paired-version assumption above)
+        if (e instanceof Error && e.message === "404") {
+          entry.expiresAt = Date.now() + GIT_CAPABILITY_TTL_MS;
+          return "disabled";
+        }
+        // transient: NOT disabled — bounded shared retry window
+        entry.expiresAt = Date.now() + GIT_CAPABILITY_UNKNOWN_RETRY_MS;
+        return "unknown";
+      }
+    })(),
+  };
+  gitCapabilityCache.set(token, entry);
+  return entry.probe;
+}
+/** Drop the cached answer (e.g. status just returned 403 after a
+ *  rollout): the next gitEnabled call re-probes immediately. */
+export function invalidateGitCapability(token: string): void {
+  gitCapabilityCache.delete(token);
+}
+/** Status 403 after a cached "enabled": invalidate and re-probe ONCE.
+ *  Returns the fresh capability; callers latch off (bounded by TTL)
+ *  when it reads disabled instead of polling into repeated 403s. */
+export async function handleGitStatusForbidden(fetchFn: typeof fetch, token: string): Promise<GitCapability> {
+  invalidateGitCapability(token);
+  return gitEnabled(fetchFn, token);
 }
 /** Test-only: drop cached capability answers. */
 export function resetGitCapabilityCache(): void {

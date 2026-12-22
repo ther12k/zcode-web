@@ -27,7 +27,7 @@ const ToolsDialog = lazy(() => import("./components/InfoDialogs").then((m) => ({
 const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((m) => ({ default: m.AnalyticsDialog })));
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
-import { gitEnabled, groupByDay } from "./lib/parity";
+import { gitEnabled, GIT_CAPABILITY_UNKNOWN_RETRY_MS, groupByDay, handleGitStatusForbidden } from "./lib/parity";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
 import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
@@ -424,18 +424,33 @@ export function App() {
   // statusbar branch chip (only when the read-only git capability is enabled)
   useEffect(() => {
     let alive = true;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     // capability first: no status fetch (and no console 403) when the
-    // deployment has the git API disabled
-    void gitEnabled(fetch, token)
-      .then((cap) => cap === "enabled" && alive
-        ? fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
-        : null)
-      // always consume the body: an unread fetch body keeps the request
-      // in-flight in Chromium and breaks networkidle-based waits
-      .then((r) => (r ? r.json().catch(() => null) : null))
-      .then((j) => { if (!alive) return; setBranch(j?.branch || null); setGitRemote(j?.remote ?? null); })
-      .catch(() => {});
-    return () => { alive = false; };
+    // deployment has the git API disabled. Unknown (transient) gets a
+    // bounded shared retry (Dot PR70 P3) so the branch chip recovers
+    // without a cwd/token change; disabled is final for this effect
+    // (capability TTL revalidation happens on the next mount/cwd).
+    const attempt = (retriesLeft: number) => {
+      void gitEnabled(fetch, token)
+        .then(async (cap) => {
+          if (!alive) return null;
+          if (cap === "unknown") {
+            if (retriesLeft > 0) retryTimer = setTimeout(() => { if (alive) attempt(retriesLeft - 1); }, GIT_CAPABILITY_UNKNOWN_RETRY_MS);
+            return null;
+          }
+          if (cap !== "enabled") return null;
+          const r = await fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } });
+          // rollout enabled->disabled: invalidate + re-probe once
+          if (r.status === 403) { void r.body?.cancel().catch(() => {}); await handleGitStatusForbidden(fetch, token).catch(() => "unknown"); return null; }
+          // always consume the body: an unread fetch body keeps the
+          // request in-flight in Chromium and breaks networkidle waits
+          return r.json().catch(() => null);
+        })
+        .then((j) => { if (!alive || !j) return; setBranch(j?.branch || null); setGitRemote(j?.remote ?? null); })
+        .catch(() => {});
+    };
+    attempt(3);
+    return () => { alive = false; if (retryTimer) clearTimeout(retryTimer); };
   }, [cwd, token]);
 
   const renameSession = useCallback(async () => {
