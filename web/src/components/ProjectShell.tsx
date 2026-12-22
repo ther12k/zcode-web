@@ -328,10 +328,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     const forCwd = cwd;
     const generation = loadGeneration.current;
     setConfirm(null);
+    // suppress auto-recreate from close start: a reopen list returning []
+    // while the kill response is delayed must not spawn a replacement
+    autoCreateAttempted.current.add(forCwd);
     try {
       await client.killShell(id);
       mutationSeq.current++;
-      autoCreateAttempted.current.add(forCwd); // explicit close: no auto-recreate
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         reconcileStaleMutation(forCwd);
         return;
@@ -346,6 +348,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         selectShell(next[0]?.id ?? null);
       }
     } catch (e) {
+      autoCreateAttempted.current.delete(forCwd); // close failed: shell remains
       onNotify(e instanceof Error ? e.message : "could not close shell", "error");
     }
   };

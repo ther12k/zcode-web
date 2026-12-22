@@ -166,6 +166,19 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.getByRole("tab", { name: /a3/ }).getAttribute("aria-selected")).toBe("true");
   });
 
+  it("reopen during pending last-tab kill does not auto-create", async () => {
+    const { client, raw, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" })); // kill pending
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // backend already killed
+    expect(raw.createShell).not.toHaveBeenCalled();
+    await act(async () => kills[0].resolve({}));
+  });
+
   it("second pointer cannot resize or finish the drag; height persists", async () => {
     const { client, lists } = makeClient();
     const view = render(drawer(client, "/a"));
