@@ -203,6 +203,28 @@
 .code-panel > .empty-history svg { color: var(--accent); opacity: .85; }
 .preview-missing{display:flex;align-items:center;justify-content:center;min-height:200px;padding:40px;color:#879084;font-size:12.5px}
 
+/* Read-only project browser: keep the list scrollable alongside the reader. */
+.file-breadcrumbs{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;max-height:28%;overflow:auto;padding:0 8px;border-bottom:1px solid var(--border);font-size:12px}
+.file-crumb{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%;color:var(--text-strong)}
+.file-crumb>button,.file-crumb>span{min-width:0;padding:6px;overflow-wrap:anywhere;text-align:left}
+.file-crumb>button{min-height:30px;background:transparent;color:var(--accent-text)}
+.file-list{min-height:0;overflow:auto;border-bottom:1px solid var(--border)}
+.file-list.with-file{max-height:45%}
+.file-list>.diff-file-header{min-height:34px;padding:6px 12px;background:transparent;color:var(--text-strong)}
+.file-list>.diff-file-header[aria-current],.file-crumb>button:hover,.file-list>.diff-file-header:hover{background:var(--surface-hover)}
+.file-list>.diff-file-header>span,.file-message,.file-path{min-width:0;overflow-wrap:anywhere}
+.file-list>.diff-file-header>span{flex:1}
+.file-list>.diff-file-header>svg,.file-crumb>svg{flex:none;color:var(--muted)}
+.file-list button:focus-visible,.file-crumb>button:focus-visible{outline-offset:-2px}
+.file-message,.file-path{padding:8px 12px;font-size:12px}
+.file-path{max-height:20%;overflow:auto;border-bottom:1px solid var(--border);color:var(--text-strong)}
+.code-panel>.empty-history{flex:none;padding:12px}
+.code-editor>.diff-content{flex:1;min-width:0;max-height:none;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:820px),(pointer:coarse){
+  .file-list>.diff-file-header,.file-crumb>button{min-height:44px}
+  .file-crumb>button{min-width:44px}
+}
+
 /* chat text scale — Settings → Text size (device-local). s = the original
    metrics; m is the default and reads closer to the desktop app. */
 .app-shell[data-fs="xs"] .messages-scroll,.app-shell[data-fs="xs"] .composer-shell{zoom:.9}

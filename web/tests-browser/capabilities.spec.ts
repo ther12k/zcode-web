@@ -14,25 +14,41 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript((t) => localStorage.setItem("zcode-web-token", t), "e2e-token");
 });
 
-test("files inspector lists real workspace files (capability enabled)", async ({ page }) => {
-  mkdirSync(WS, { recursive: true });
-  const marker = `capabilities-marker-${Date.now()}.txt`;
-  writeFileSync(join(WS, marker), "capability fixture payload");
+test("files inspector browses nested workspace files at mobile width (capability enabled)", async ({ page }) => {
+  const project = `files-project-${Date.now()}`;
+  const folder = `src #${"long".repeat(28)}`;
+  const dir = join(WS, project, folder);
+  mkdirSync(dir, { recursive: true });
   try {
-    await page.goto("/w/" + encodeURIComponent(WS));
+    for (let i = 10; i < 30; i++) writeFileSync(join(dir, `file-${i}.txt`), "fixture");
+    const marker = "read 100%.txt";
+    const payload = "capability fixture payload ".repeat(30).trim();
+    writeFileSync(join(dir, marker), payload);
+
+    await page.setViewportSize({ width: 375, height: 650 });
+    await page.goto("/w/" + encodeURIComponent(join(WS, project)));
     await expect(page.getByLabel("Message Zcode")).toBeVisible();
-    await page.getByLabel("Show preview panel").last().click();
+    await page.getByRole("button", { name: "Open preview panel" }).click();
     await page.getByRole("tab", { name: "Files" }).click();
-    const browse = page.getByText("Browse files");
-    if (await browse.isVisible().catch(() => false)) await browse.click();
-    // the real listing includes the file this test just created
-    await expect(page.locator(".preview-panel .code-panel")).toBeVisible();
-    await expect(page.locator(".preview-panel")).toContainText(marker);
-    // opening it renders its real content through the files API
-    await page.locator(".preview-panel .file-tabs button", { hasText: marker }).first().click();
-    await expect(page.locator(".preview-panel")).toContainText("capability fixture payload");
+    const rows = page.getByRole("group", { name: "Directory entries" });
+    await rows.getByRole("button", { name: `Open folder: ${folder}` }).click();
+    await expect(rows.getByRole("button")).toHaveCount(21);
+    expect(await rows.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+    const lastFile = rows.getByRole("button", { name: marker, exact: true });
+    expect((await lastFile.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await lastFile.click();
+    await expect(page.getByText(`${folder}/${marker}`, { exact: true })).toBeVisible();
+    await expect(page.locator(".code-editor code")).toHaveText(payload);
+    for (const selector of [".file-breadcrumbs", ".file-list", ".file-path", ".code-editor pre"]) {
+      expect(await page.locator(selector).evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(
+        await page.locator(selector).evaluate((el) => el.clientWidth),
+      );
+    }
+    await page.getByRole("navigation", { name: "Project path" }).getByRole("button", { name: project }).click();
+    await expect(rows.getByRole("button", { name: `Open folder: ${folder}` })).toBeVisible();
+    await expect(page.locator(".code-editor")).toHaveCount(0);
   } finally {
-    rmSync(join(WS, marker), { force: true });
+    rmSync(join(WS, project), { recursive: true, force: true });
   }
 });
 

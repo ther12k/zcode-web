@@ -343,7 +343,7 @@ describe("gitCapabilityRetryDelayMs (Astra PR70 timing)", () => {
     // consumer arriving 45s later schedules ~15s, not another 60s
     const delay = gitCapabilityRetryDelayMs("tok-a", t0 + 45_000);
     expect(delay).toBeGreaterThan(10_000);
-    expect(delay).toBeLessThanOrEqual(15_000);
+    expect(delay).toBeLessThanOrEqual(16_000); // +1s slack: cache stamps expiresAt after t0
     expect(gitCapabilityRetryDelayMs("nope")).toBe(0);
   });
 });

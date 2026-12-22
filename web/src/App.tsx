@@ -1028,6 +1028,7 @@ export function App() {
             goal={activeSession?.goal}
             todos={activeSession ? sessionTodos[activeSession.id] : undefined}
             runStartedAt={runBusySince}
+            authToken={token}
           />
         ) : (
           <div className="pane-rail" aria-label="Preview panel collapsed">
