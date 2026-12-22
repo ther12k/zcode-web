@@ -18,7 +18,7 @@ import { scanIssueRefs, issueKey, parseIssueKey, type IssueIdentity, type Scanne
 import { loadDraft, saveDraft, loadPrefs, savePrefs, rememberRecentModel } from "../state/prefs";
 import { compactModelRef, compactProviderId, filterModels, groupModels, modelLabel, recentModels, modelFamily } from "../lib/modelPicker";
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
-import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
+import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
@@ -209,15 +209,35 @@ export function ChatPanel({
     poll.supersede();
     setChanged(null);
     const controller = new AbortController();
+    let gitOffUntil = 0; // bounded latch (Dot PR70 P2): re-probe after TTL, never forever
     const load = () => {
-      if (document.visibilityState !== "visible") return;
+      if (Date.now() < gitOffUntil || document.visibilityState !== "visible") return;
       const seq = poll.begin();
       if (seq == null) return; // previous poll still in flight
       const token = localStorage.getItem("zcode-web-token") || "";
-      void fetchBoundedJson<{ entries?: { status: string; path: string }[]; stats?: { insertions: number; deletions: number } | null }>(fetch, `/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } }, GIT_POLL_TIMEOUT_MS, controller.signal)
-        .then((j) => { if (poll.isCurrent(seq)) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
-        .catch(() => { if (poll.isCurrent(seq)) setChanged(null); })
-        .finally(() => poll.finish(seq));
+      // capability first: a disabled git API stops the poll instead of
+      // logging a 403 every 15s; the chip stays hidden (never fabricated)
+      void gitEnabled(fetch, token).then((cap) => {
+        if (cap !== "enabled") {
+          // disabled latches the poll off for one TTL (rollout back to
+          // enabled is picked up on re-probe); unknown retries next tick
+          if (cap === "disabled") gitOffUntil = Date.now() + gitCapabilityRetryDelayMs(token);
+          poll.finish(seq); if (poll.isCurrent(seq)) setChanged(null); return;
+        }
+        void fetchBoundedJson<{ entries?: { status: string; path: string }[]; stats?: { insertions: number; deletions: number } | null }>(fetch, `/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } }, GIT_POLL_TIMEOUT_MS, controller.signal)
+          .then((j) => { if (poll.isCurrent(seq)) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
+          .catch(async (e) => {
+            // rollout enabled->disabled: status 403 invalidates the
+            // cached capability and re-probes once; disabled latches
+            // bounded instead of logging a 403 every 15s
+            if (e instanceof Error && e.message === "403") {
+              const cap = await handleGitStatusForbidden(fetch, token).catch(() => "unknown" as const);
+              if (cap === "disabled") gitOffUntil = Date.now() + gitCapabilityRetryDelayMs(token);
+            }
+            if (poll.isCurrent(seq)) setChanged(null);
+          })
+          .finally(() => poll.finish(seq));
+      });
     };
     load();
     const timer = setInterval(load, 15000);

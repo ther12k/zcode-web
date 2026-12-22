@@ -125,6 +125,89 @@ export async function fetchBoundedJson<T>(
   });
 }
 
+/** Git capability discovery: ask /api/git/capability instead of
+ *  polling /api/git/status into a 403 on deployments where
+ *  ZCODE_ENABLE_GIT is off. Answers are cached per token for a BOUNDED
+ *  TTL (Dot PR70 P2): a config rollout/restart with an existing tab
+ *  and the same token is picked up within GIT_CAPABILITY_TTL_MS (+ consumer cadence) in
+ *  both directions (enabled->disabled and disabled->enabled), and a
+ *  status 403 invalidates the cache and re-probes once immediately
+ *  (handleGitStatusForbidden) so the poll never logs repeated 403s.
+ *  A transient failure is "unknown", shared by concurrent callers and
+ *  retried after a short bounded window — never latched disabled.
+ *  404 (pre-capability server) reads disabled: this assumes the web
+ *  bundle and server are deployed as a paired version; a legacy
+ *  server with git enabled but no capability endpoint would read
+ *  disabled until upgraded (documented paired-version assumption). */
+export type GitCapability = "enabled" | "disabled" | "unknown";
+export const GIT_CAPABILITY_TTL_MS = 60_000;
+export const GIT_CAPABILITY_UNKNOWN_RETRY_MS = 5_000;
+const gitCapabilityCache = new Map<string, { probe: Promise<GitCapability>; expiresAt: number }>();
+export function gitEnabled(fetchFn: typeof fetch, token: string, now: number = Date.now()): Promise<GitCapability> {
+  const cached = gitCapabilityCache.get(token);
+  if (cached && now < cached.expiresAt) return cached.probe;
+  let entry!: { probe: Promise<GitCapability>; expiresAt: number };
+  entry = {
+    expiresAt: Number.POSITIVE_INFINITY, // in-flight: share one probe
+    probe: (async (): Promise<GitCapability> => {
+      try {
+        const j = await fetchBoundedJson<{ enabled?: boolean }>(
+          fetchFn, "/api/git/capability",
+          { headers: { authorization: `Bearer ${token}` } },
+          GIT_POLL_TIMEOUT_MS,
+        );
+        entry.expiresAt = Date.now() + GIT_CAPABILITY_TTL_MS;
+        return j.enabled === true ? "enabled" : "disabled";
+      } catch (e) {
+        // 404 = pre-capability server (paired-version assumption above)
+        if (e instanceof Error && e.message === "404") {
+          entry.expiresAt = Date.now() + GIT_CAPABILITY_TTL_MS;
+          return "disabled";
+        }
+        // transient: NOT disabled — bounded shared retry window
+        entry.expiresAt = Date.now() + GIT_CAPABILITY_UNKNOWN_RETRY_MS;
+        return "unknown";
+      }
+    })(),
+  };
+  gitCapabilityCache.set(token, entry);
+  return entry.probe;
+}
+/** Drop the cached answer (e.g. status just returned 403 after a
+ *  rollout): the next gitEnabled call re-probes immediately. */
+/** Ms until the cached answer for token expires (0 if none/expired).
+ *  Consumers schedule re-probe by THIS, not a fresh full TTL, so UI
+ *  recovery after a rollout is bounded by one TTL from the probe plus the consumer's own poll cadence (ChatPanel 15s; App schedules at expiry) —
+ *  late consumption of a cached disabled answer cannot stack delays. */
+export function gitCapabilityRetryDelayMs(token: string, now: number = Date.now()): number {
+  const cached = gitCapabilityCache.get(token);
+  if (!cached || !Number.isFinite(cached.expiresAt)) return 0;
+  return Math.max(0, cached.expiresAt - now);
+}
+export function invalidateGitCapability(token: string): void {
+  gitCapabilityCache.delete(token);
+}
+/** Status 403 after a cached "enabled": invalidate and re-probe ONCE.
+ *  Returns the fresh capability; callers latch off (bounded by TTL)
+ *  when it reads disabled instead of polling into repeated 403s. */
+export async function handleGitStatusForbidden(fetchFn: typeof fetch, token: string): Promise<GitCapability> {
+  invalidateGitCapability(token);
+  return gitEnabled(fetchFn, token);
+}
+/** Branch/remote bound to the {cwd, token} scope that produced them
+ *  (Dot PR70 R2 P2): a scope switch can never surface the previous
+ *  repo's branch or bare-issue binding, however loads interleave. */
+export type GitRemote = { host: string; owner: string; repo: string };
+export type ScopedGitBranch = { cwd: string; token: string; branch: string | null; remote: GitRemote | null };
+export function scopedGitBranch(state: ScopedGitBranch | null, cwd: string, token: string): { branch: string | null; remote: GitRemote | null } {
+  if (!state || state.cwd !== cwd || state.token !== token) return { branch: null, remote: null };
+  return { branch: state.branch, remote: state.remote };
+}
+/** Test-only: drop cached capability answers. */
+export function resetGitCapabilityCache(): void {
+  gitCapabilityCache.clear();
+}
+
 export function todoSummary(todos: TodoItem[] | null | undefined): TodoSummary | null {
   if (!todos || todos.length === 0) return null;
   const done = todos.filter((t) => t.status === "completed").length;

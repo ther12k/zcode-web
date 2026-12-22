@@ -431,6 +431,16 @@ describe("ZWUI-048: file API routes (exact list route before the read catch-all)
   });
 });
 
+describe("git capability discovery (no 403 polling when disabled)", () => {
+  it("reports enabled and requires the bearer token", async () => {
+    const noAuth = await fetch(`${BASE}/api/git/capability`);
+    assert.equal(noAuth.status, 401);
+    const r = await fetch(`${BASE}/api/git/capability`, { headers: auth });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { enabled: true });
+  });
+});
+
 describe("ZWUI-106: /api/git/status real numstat (staged + unstaged)", () => {
   it("reports exact tracked insertions/deletions from a real repo", async () => {
     const repo = join(ws, "gitproj");

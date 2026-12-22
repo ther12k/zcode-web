@@ -27,7 +27,7 @@ const ToolsDialog = lazy(() => import("./components/InfoDialogs").then((m) => ({
 const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((m) => ({ default: m.AnalyticsDialog })));
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
-import { groupByDay } from "./lib/parity";
+import { gitCapabilityRetryDelayMs, gitEnabled, GIT_CAPABILITY_TTL_MS, GIT_CAPABILITY_UNKNOWN_RETRY_MS, groupByDay, handleGitStatusForbidden, scopedGitBranch, type ScopedGitBranch } from "./lib/parity";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
 import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
@@ -192,9 +192,10 @@ export function App() {
     (() => { try { const v = localStorage.getItem("zcode-sidebar-sort"); return v === "name" ? "name" : "recent"; } catch { return "recent"; } })()
   );
   const [sortMenu, setSortMenu] = useState(false);
-  const [branch, setBranch] = useState<string | null>(null);
-  // GitHub repo bound to this project (origin remote) — bare #N resolves here
-  const [gitRemote, setGitRemote] = useState<{ host: string; owner: string; repo: string } | null>(null);
+  // Branch + GitHub repo (origin remote; bare #N resolves here) bound
+  // to the {cwd, token} scope that produced them — never stale-bound
+  // to a previous repo after a scope switch (Dot PR70 R2 P2).
+  const [gitScope, setGitScope] = useState<ScopedGitBranch | null>(null);
   // ZWUI-051: issue references seen in the conversation + the one selected
   const [conversationIssues, setConversationIssues] = useState<ScannedIssueRef[]>([]);
   const [selectedIssue, setSelectedIssue] = useState<IssueIdentity | null>(null);
@@ -318,6 +319,7 @@ export function App() {
     }
     return prefs.rootPath && roots.includes(prefs.rootPath) ? prefs.rootPath : roots[0] || "";
   }, [params.workspace, roots, prefs.rootPath]);
+  const { branch, remote: gitRemote } = scopedGitBranch(gitScope, cwd, token);
 
   // $workspace params are encoded by the router — pass the RAW path and let it
   // encode once; pre-encoding here double-encodes (%2F becomes %252F)
@@ -424,13 +426,53 @@ export function App() {
   // statusbar branch chip (only when the read-only git capability is enabled)
   useEffect(() => {
     let alive = true;
-    void fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
-      // always consume the body: an unread fetch body keeps the request
-      // in-flight in Chromium and breaks networkidle-based waits
-      .then((r) => r.json().catch(() => null))
-      .then((j) => { if (!alive) return; setBranch(j?.branch || null); setGitRemote(j?.remote ?? null); })
-      .catch(() => {});
-    return () => { alive = false; };
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    // Scope change clears immediately; scopedGitBranch also refuses to
+    // surface a previous scope's branch/remote (Dot PR70 R2 P2).
+    setGitScope(null);
+    // Capability first: no status fetch (no console 403) when disabled.
+    // Unknown gets bounded shared retry; disabled/403 refresh on the
+    // capability TTL (probe only, no status spam) so a rollout back to
+    // enabled recovers in the same mounted scope.
+    const schedule = (ms: number, retriesLeft: number) => {
+      retryTimer = setTimeout(() => { if (alive) attempt(retriesLeft); }, ms);
+    };
+    const attempt = (retriesLeft: number) => {
+      void gitEnabled(fetch, token)
+        .then(async (cap) => {
+          if (!alive) return;
+          if (cap === "unknown") {
+            // fast bounded retry, then slow TTL fallback — never exit
+            if (retriesLeft > 0) schedule(GIT_CAPABILITY_UNKNOWN_RETRY_MS, retriesLeft - 1);
+            else schedule(GIT_CAPABILITY_TTL_MS, 3);
+            return;
+          }
+          if (cap === "disabled") { setGitScope(null); schedule(gitCapabilityRetryDelayMs(token), 3); return; }
+          const r = await fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } });
+          if (r.status === 403) {
+            void r.body?.cancel().catch(() => {});
+            await handleGitStatusForbidden(fetch, token).catch(() => "unknown");
+            if (alive) { setGitScope(null); schedule(gitCapabilityRetryDelayMs(token), 3); }
+            return;
+          }
+          // always consume the body (networkidle waits)
+          const j = await r.json().catch(() => null);
+          if (!alive) return;
+          setGitScope(j ? { cwd, token, branch: j.branch || null, remote: j.remote ?? null } : null);
+          // same-scope freshness: bounded TTL refresh clears the chip
+          // if a rollout disables git (probe first, no status spam)
+          schedule(GIT_CAPABILITY_TTL_MS, 3);
+        })
+        .catch(() => {
+          // transient network rejection must not kill the refresh
+          // chain: bounded fast retry, then periodic TTL fallback
+          if (!alive) return;
+          if (retriesLeft > 0) schedule(GIT_CAPABILITY_UNKNOWN_RETRY_MS, retriesLeft - 1);
+          else schedule(GIT_CAPABILITY_TTL_MS, 3);
+        });
+    };
+    attempt(3);
+    return () => { alive = false; if (retryTimer) clearTimeout(retryTimer); };
   }, [cwd, token]);
 
   const renameSession = useCallback(async () => {

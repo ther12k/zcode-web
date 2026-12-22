@@ -1670,6 +1670,13 @@ async function handleApi(req, res, url) {
     return res.end(readFileSync(file));
   }
 
+  // Capability discovery (parity slice): clients ask ONCE whether the
+  // read-only git API is enabled instead of polling /api/git/status into
+  // a 403 every tick on deployments without ZCODE_ENABLE_GIT=1.
+  if (route === "/api/git/capability" && req.method === "GET") {
+    return sendJson(res, 200, { enabled: process.env.ZCODE_ENABLE_GIT === "1" });
+  }
+
   // Opt-in via ZCODE_ENABLE_GIT=1; executes `git status --porcelain` /
   // `git diff` in an allowed-root cwd. No staging, no checkout, no writes.
   if (route === "/api/git/status" && req.method === "GET") {

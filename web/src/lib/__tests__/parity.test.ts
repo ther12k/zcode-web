@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { activeAgentsSummary, subagentDetailRows, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
+import { activeAgentsSummary, subagentDetailRows, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, gitEnabled, GIT_CAPABILITY_TTL_MS, GIT_CAPABILITY_UNKNOWN_RETRY_MS, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, resetGitCapabilityCache, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
 
 describe("ZWUI-106 parity summaries", () => {
   it("todo chip label mirrors desktop In progress x/y", () => {
@@ -236,5 +236,114 @@ describe("subagentDetailRows", () => {
     expect(subagentDetailRows({ id: "s2", status: "completed" }, 0)).toEqual([{ label: "Status", value: "completed" }]);
     expect(subagentDetailRows({ id: "s4", status: "running", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(true);
     expect(subagentDetailRows({ id: "s3", status: "completed", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(false);
+  });
+});
+
+describe("git capability discovery", () => {
+  const jsonRes = (status: number, body: unknown) =>
+    ({ ok: status < 300, status, json: async () => body, body: null }) as unknown as Response;
+
+  it("caches a definitive answer per token (one probe, no status polling)", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: false }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(String(f.mock.calls[0][0])).toBe("/api/git/capability");
+  });
+
+  it("enabled=true passes through; a different token re-probes", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: true }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-b")).toBe("enabled");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it("404 (pre-capability server) reads disabled and is cached", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(404, { error: "not found" }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("transient failure is shared/bounded, then retries and can succeed", async () => {
+    resetGitCapabilityCache();
+    let n = 0;
+    const f = vi.fn(async () => (++n === 1 ? jsonRes(500, {}) : jsonRes(200, { enabled: true })));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("unknown");
+    // bounded shared window: concurrent callers share the unknown
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("unknown");
+    expect(f).toHaveBeenCalledTimes(1);
+    // after the window the retry can succeed (unknown -> enabled)
+    expect(await gitEnabled(f as typeof fetch, "tok-a", Date.now() + GIT_CAPABILITY_UNKNOWN_RETRY_MS + 1)).toBe("enabled");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("git capability rollout (Dot PR70 P2)", () => {
+  const jsonRes = (status: number, body: unknown) =>
+    ({ ok: status < 300, status, json: async () => body, body: null }) as unknown as Response;
+
+  it("enabled -> disabled rollout same token: TTL expiry re-probes", async () => {
+    resetGitCapabilityCache();
+    let enabled = true;
+    const f = vi.fn(async () => jsonRes(200, { enabled }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled");
+    enabled = false; // server restart with ZCODE_ENABLE_GIT off
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled"); // within TTL
+    expect(await gitEnabled(f as typeof fetch, "tok-a", Date.now() + GIT_CAPABILITY_TTL_MS + 1)).toBe("disabled");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it("disabled -> enabled rollout same token: TTL expiry re-probes", async () => {
+    resetGitCapabilityCache();
+    let enabled = false;
+    const f = vi.fn(async () => jsonRes(200, { enabled }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    enabled = true;
+    expect(await gitEnabled(f as typeof fetch, "tok-a", Date.now() + GIT_CAPABILITY_TTL_MS + 1)).toBe("enabled");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it("status 403 invalidates immediately and re-probes once (no repeated 403)", async () => {
+    resetGitCapabilityCache();
+    let enabled = true;
+    const f = vi.fn(async () => jsonRes(200, { enabled }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled");
+    enabled = false;
+    expect(await handleGitStatusForbidden(f as typeof fetch, "tok-a")).toBe("disabled");
+    // fresh disabled answer is cached: further polls probe nothing
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("scopedGitBranch (Dot PR70 R2 P2)", () => {
+  it("A -> B scope switch never surfaces A's branch/remote", async () => {
+    const { scopedGitBranch } = await import("../parity");
+    const a = { cwd: "/a", token: "tok", branch: "main", remote: { host: "github.com", owner: "o", repo: "a" } };
+    expect(scopedGitBranch(a, "/a", "tok")).toEqual({ branch: "main", remote: a.remote });
+    expect(scopedGitBranch(a, "/b", "tok")).toEqual({ branch: null, remote: null });
+    expect(scopedGitBranch(a, "/a", "other")).toEqual({ branch: null, remote: null });
+    expect(scopedGitBranch(null, "/b", "tok")).toEqual({ branch: null, remote: null });
+  });
+});
+
+describe("gitCapabilityRetryDelayMs (Astra PR70 timing)", () => {
+  const jsonRes = (status: number, body: unknown) =>
+    ({ ok: status < 300, status, json: async () => body, body: null }) as unknown as Response;
+  it("late consumption of cached disabled does not stack a full TTL", async () => {
+    const { gitCapabilityRetryDelayMs } = await import("../parity");
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: false }));
+    const t0 = Date.now();
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    // consumer arriving 45s later schedules ~15s, not another 60s
+    const delay = gitCapabilityRetryDelayMs("tok-a", t0 + 45_000);
+    expect(delay).toBeGreaterThan(10_000);
+    expect(delay).toBeLessThanOrEqual(15_000);
+    expect(gitCapabilityRetryDelayMs("nope")).toBe(0);
   });
 });
