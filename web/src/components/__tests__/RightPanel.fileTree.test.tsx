@@ -122,6 +122,30 @@ describe("Files tab", () => {
     expect(screen.queryByText("old project payload")).toBeNull();
   });
 
+  it("refresh invalidates pending and loaded readers, preserving navigation (Astra PR71 P2)", async () => {
+    const { respond, rerender } = await start();
+    await respond(list(cwd), { entries: [folder("src")] });
+    click("Open folder: src");
+    await respond(list(`${cwd}/src`), { entries: [entry("a.txt")] });
+    click("a.txt"); // read pending
+    rerender(panel(cwd, 1));
+    expect(screen.queryByText("src/a.txt")).toBeNull();
+    await respond(list(`${cwd}/src`), { entries: [] }, 200, 1);
+    await respond(file(`${cwd}/src/a.txt`), { content: "obsolete payload" });
+    expect(screen.getByText("This folder is empty.")).toBeTruthy();
+    expect(screen.queryByText("obsolete payload")).toBeNull();
+    expect(screen.getByText("src").getAttribute("aria-current")).toBe("location");
+    rerender(panel(cwd, 2));
+    await respond(list(`${cwd}/src`), { entries: [entry("b.txt")] }, 200, 2);
+    click("b.txt");
+    await respond(file(`${cwd}/src/b.txt`), { content: "loaded payload" });
+    expect(screen.getByText("loaded payload")).toBeTruthy();
+    rerender(panel(cwd, 3)); // loaded reader must not survive refresh
+    expect(screen.queryByText("loaded payload")).toBeNull();
+    await respond(list(`${cwd}/src`), { entries: [] }, 200, 3);
+    expect(screen.getByText("This folder is empty.")).toBeTruthy();
+  });
+
   it("shows current request errors without misreporting an empty folder or file", async () => {
     const { respond, rerender } = await start();
     await respond(list(cwd), { error: "directory not found" }, 404);

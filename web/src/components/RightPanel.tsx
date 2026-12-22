@@ -411,7 +411,7 @@ function FileDirectory({ cwd, segments, refreshKey, onEnter }: {
 }) {
   const dir = projectFilePath(cwd, segments);
   const [listing, setListing] = useState<{ refreshKey: number; result: FileResult<FileEntry[]> } | null>(null);
-  const [selection, setSelection] = useState<{ name: string; attempt: number } | null>(null);
+  const [selection, setSelection] = useState<{ name: string; attempt: number; refreshKey: number } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -429,26 +429,28 @@ function FileDirectory({ cwd, segments, refreshKey, onEnter }: {
   }, [dir, refreshKey]);
 
   const result = listing?.refreshKey === refreshKey ? listing.result : null;
+  // Astra PR71 P2: refresh invalidates the reader too, not just the listing
+  const activeSelection = selection?.refreshKey === refreshKey ? selection : null;
   return (
     <>
-      <div className={`file-list${selection ? " with-file" : ""}`} role="group" aria-label="Directory entries" aria-busy={!result}>
+      <div className={`file-list${activeSelection ? " with-file" : ""}`} role="group" aria-label="Directory entries" aria-busy={!result}>
         {!result ? <p className="file-message" role="status">Loading directory…</p>
           : result.error !== undefined ? <p className="file-message danger-text" role="alert">{result.error}</p>
           : result.data.length === 0 ? <p className="file-message" role="status">This folder is empty.</p>
           : result.data.map(({ name, dir: isDir }) => (
             <button type="button" key={name} className="diff-file-header"
               aria-label={isDir ? `Open folder: ${name}` : undefined}
-              aria-current={selection?.name === name && !isDir ? "true" : undefined}
-              onClick={() => isDir ? onEnter(name) : setSelection((prev) => ({ name, attempt: (prev?.attempt ?? 0) + 1 }))}>
+              aria-current={activeSelection?.name === name && !isDir ? "true" : undefined}
+              onClick={() => isDir ? onEnter(name) : setSelection((prev) => ({ name, attempt: (prev?.attempt ?? 0) + 1, refreshKey }))}>
               {isDir ? <FolderClosed size={14} aria-hidden="true" /> : <FileCode2 size={14} aria-hidden="true" />}
               <span>{name}</span>
               {isDir && <ChevronRight size={12} aria-hidden="true" />}
             </button>
           ))}
       </div>
-      {selection ? (
-        <FileContents key={selection.attempt} path={projectFilePath(dir, [selection.name])}
-          relativePath={[...segments, selection.name].join("/")} />
+      {activeSelection ? (
+        <FileContents key={activeSelection.attempt} path={projectFilePath(dir, [activeSelection.name])}
+          relativePath={[...segments, activeSelection.name].join("/")} />
       ) : result?.data?.some((entry) => !entry.dir) ? (
         <div className="empty-history"><p>Select a file to read it here.</p></div>
       ) : null}
