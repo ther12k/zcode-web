@@ -432,4 +432,31 @@ describe("ProjectShellDrawer project fencing", () => {
     if (lists.get("/a")![3]) await act(async () => lists.get("/a")![3].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 222 }])));
     expect(screen.getByRole("tab", { name: /a1/ }).getAttribute("title")).toContain("pid 222");
   });
+
+  it("confirmed restart survives superseded reconciliation and failed reopen", async () => {
+    const { client, lists, restarts } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 111 }])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    view.rerender(drawer(client, "/a", false)); view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 111 }])));
+    await act(async () => restarts[0].resolve({ shell: { ...shell("a1", "/a"), pid: 222 } }));
+    view.rerender(drawer(client, "/a", false));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 222 }])));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![3].reject(new Error("down")));
+    expect(screen.getByRole("tab", { name: /a1/ }).getAttribute("title")).toContain("pid 222");
+    expect(screen.getByRole("alert").textContent).toContain("down");
+  });
+
+  it("delayed auto-create does not steal explicit selection", async () => {
+    const { client, lists, creates } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto creates[0]
+    fireEvent.click(screen.getByRole("button", { name: "New shell" }));
+    await act(async () => creates[1].resolve({ shell: shell("b1", "/a") }));
+    await act(async () => creates[0].resolve({ shell: shell("a-auto", "/a") }));
+    expect(screen.getByRole("tab", { name: /b1/ }).getAttribute("aria-selected")).toBe("true");
+  });
 });

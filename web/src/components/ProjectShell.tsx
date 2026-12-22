@@ -321,7 +321,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           }
           if (!killedIds.current.has(created.shell.id)) {
             setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
-            selectShell(created.shell.id);
+            if (!activeIdRef.current) selectShell(created.shell.id); // don't steal explicit selection
           }
         }
       } catch (e) {
@@ -412,11 +412,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         // stale restart: refetch metadata AND remount the affected terminal
         // (fresh scrollback/stream) if it is still the selected one
         if (cwdRef.current === forCwd && activeIdRef.current === id) setRestartNonce((n) => n + 1);
-        reconcileStaleMutation(forCwd, () => {
-          if (shellMutationSeq.current.get(id) !== mySeq) return; // newer restart wins
+        // confirmed metadata applied immediately, independent of refetch fate
+        if (shellMutationSeq.current.get(id) === mySeq) {
           setSnapshot((cur) => (cur?.cwd === forCwd
             ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) } : cur));
-        });
+        }
+        reconcileStaleMutation(forCwd);
         return;
       }
       setSnapshot((cur) => (cur?.cwd === forCwd
