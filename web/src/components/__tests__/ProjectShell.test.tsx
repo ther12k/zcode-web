@@ -34,6 +34,7 @@ function deferred<T>() {
 function makeClient() {
   const lists = new Map<string, ReturnType<typeof deferred>[]>();
   const creates: ReturnType<typeof deferred>[] = [];
+  const kills: ReturnType<typeof deferred>[] = [];
   const client = {
     shells: vi.fn((cwd: string) => {
       const d = deferred();
@@ -45,13 +46,13 @@ function makeClient() {
       creates.push(d);
       return d.promise;
     }),
-    killShell: vi.fn(async () => ({})),
+    killShell: vi.fn(() => { const d = deferred(); kills.push(d); return d.promise; }),
     restartShell: vi.fn(async (id: string) => ({ shell: shell(id, "/a") })),
     shellTicket: vi.fn(async () => "ticket"),
     shellInput: vi.fn(async () => ({})),
     shellResize: vi.fn(async () => ({})),
   };
-  return { client: client as unknown as ApiClient, raw: client, lists, creates };
+  return { client: client as unknown as ApiClient, raw: client, lists, creates, kills };
 }
 
 const drawer = (client: ApiClient, cwd: string, open = true) => (
@@ -110,10 +111,74 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.getByText(/b1/)).toBeTruthy();
     view.rerender(drawer(client, "/a")); // A refresh pending again
     await act(async () => creates[0].resolve({ shell: shell("a2", "/a") }));
-    // stale-generation result dropped: B's shell not shown under A, a2 not merged
+    // stale result not installed directly and B never leaks; reconcile refetches A
     expect(screen.queryByText(/b1/)).toBeNull();
-    expect(screen.queryByText(/a2/)).toBeNull();
-    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")])));
+    // snapshot predates the mutation -> discarded + refetched with a2
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
     expect(screen.getByText(/a2/)).toBeTruthy();
+    expect(screen.queryByText(/b1/)).toBeNull();
+  });
+
+  it("manual create before stale reopen list is retained", async () => {
+    const { client, lists, creates, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [])));
+    await act(async () => creates[0].resolve({ shell: shell("a1", "/a") })); // auto
+    // close last shell, hide, reopen: retained empty state, list pending
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    fireEvent.click(screen.getByRole("button", { name: "New shell" }));
+    await act(async () => creates[1].resolve({ shell: shell("manual1", "/a") }));
+    expect(screen.getByText(/manual1/)).toBeTruthy();
+    // stale empty snapshot arrives: discarded + refetched, tab retained
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [])));
+    expect(screen.getByText(/manual1/)).toBeTruthy();
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("manual1", "/a")])));
+    expect(screen.getByText(/manual1/)).toBeTruthy();
+  });
+
+  it("pending auto-create across hide/reopen becomes discoverable", async () => {
+    const { client, lists, creates } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto-create pending
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // still empty, auto suppressed
+    await act(async () => creates[0].resolve({ shell: shell("auto1", "/a") })); // stale success -> refetch
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("auto1", "/a")])));
+    expect(screen.getByText(/auto1/)).toBeTruthy();
+  });
+
+  it("delayed close preserves a newer tab selection", async () => {
+    const { client, lists, kills } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a"), shell("a3", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    fireEvent.click(screen.getByRole("tab", { name: /a3/ }));
+    await act(async () => kills[0].resolve({}));
+    expect(screen.queryByText(/a1 ·/)).toBeNull();
+    expect(screen.getByRole("tab", { name: /a3/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("second pointer cannot resize or finish the drag; height persists", async () => {
+    const { client, lists } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    const resizer = screen.getByLabelText("Resize shell drawer");
+    fireEvent.pointerDown(resizer, { pointerId: 1, clientY: 500 });
+    fireEvent.pointerMove(window, { pointerId: 2, clientY: 100 }); // ignored
+    fireEvent.pointerUp(window, { pointerId: 2, clientY: 100 }); // ignored
+    fireEvent.pointerMove(window, { pointerId: 1, clientY: 400 }); // +100 from 300
+    fireEvent.pointerUp(window, { pointerId: 1, clientY: 400 });
+    expect(localStorage.getItem("zcode-shell-height")).toBe("400");
+    view.unmount();
+    render(drawer(client, "/a"));
+    expect((screen.getByLabelText("Project shell") as HTMLElement).style.height).toBe("400px");
+    localStorage.removeItem("zcode-shell-height");
   });
 });

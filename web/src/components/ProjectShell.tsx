@@ -204,15 +204,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   onClose: () => void;
   onNotify: (text: string, type?: "success" | "error") => void;
 }) {
-  const [shells, setShells] = useState<ProjectShellInfo[]>([]);
-  // which project `shells`/`error`/`confirm` belong to; a cwd switch must
-  // never render or act on the previous project's shells (stale-state guard)
-  const [shellsCwd, setShellsCwd] = useState<string | null>(null);
+  // shell list + ownership transition atomically in one snapshot: a cwd
+  // switch must never render or act on the previous project's shells
+  const [snapshot, setSnapshot] = useState<{ cwd: string; shells: ProjectShellInfo[] } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [capability, setCapability] = useState<ShellCapability | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // error ownership is scoped independently: a failed load for project B
-  // must never relabel project A's retained shells as B's
+  // error ownership scoped independently: a failed load for project B must
+  // never relabel project A's retained shells as B's
   const [errorCwd, setErrorCwd] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ kind: "close" | "restart"; id: string } | null>(null);
   const [restartNonce, setRestartNonce] = useState(0);
@@ -223,19 +222,40 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const autoCreatedFor = useRef<string | null>(null);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const activeIdRef = useRef<string | null>(null);
+  const selectShell = (id: string | null) => { activeIdRef.current = id; setActiveId(id); };
   const loadGeneration = useRef(0);
-  const shellsCwdRef = useRef<string | null>(null);
-  const ownShells = (forCwd: string) => { shellsCwdRef.current = forCwd; setShellsCwd(forCwd); };
+  // bumped on every successful mutation; a list snapshot requested before
+  // a mutation is stale even in the same generation and must be refetched
+  const mutationSeq = useRef(0);
 
   const refresh = useCallback(async (forCwd: string, generation: number) => {
-    const r = await client.shells(forCwd);
-    if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-      setShells(r.shells);
-      ownShells(forCwd);
+    for (;;) {
+      const seqAtRequest = mutationSeq.current;
+      const r = await client.shells(forCwd);
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return r;
+      if (mutationSeq.current !== seqAtRequest) continue; // superseded snapshot: refetch
+      setSnapshot({ cwd: forCwd, shells: r.shells });
       setCapability(r.capability);
+      return r;
     }
-    return r;
   }, [client]);
+
+  // A creation that completed after its generation ended still exists
+  // server-side; if its project is shown again, refetch so it is
+  // discoverable instead of silently dropped (no duplicate creation).
+  const reconcileStaleCreate = useCallback((forCwd: string) => {
+    if (!openRef.current || cwdRef.current !== forCwd) return;
+    const generation = loadGeneration.current;
+    void refresh(forCwd, generation).then((r) => {
+      if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current) && r.shells.length) {
+        selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
+          ? activeIdRef.current : r.shells[0].id);
+      }
+    }).catch(() => {});
+  }, [refresh]);
 
   useEffect(() => {
     if (!open) return;
@@ -248,16 +268,20 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         const r = await refresh(forCwd, generation);
         if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
         if (r.shells.length) {
-          setActiveId((cur) => (cur && r.shells.some((s) => s.id === cur) ? cur : r.shells[0].id));
+          selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
+            ? activeIdRef.current : r.shells[0].id);
         } else if (r.capability.available && autoCreatedFor.current !== forCwd) {
           // opening the drawer on a project with no shell starts one,
           // like the desktop terminal; killing the last tab does not loop
           autoCreatedFor.current = forCwd;
           const created = await client.createShell(forCwd);
-          if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
-          setShells((cur) => mergeCreatedShell(cur, shellsCwdRef.current, forCwd, created.shell));
-          ownShells(forCwd);
-          setActiveId(created.shell.id);
+          mutationSeq.current++;
+          if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+            reconcileStaleCreate(forCwd);
+            return;
+          }
+          setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
+          selectShell(created.shell.id);
         }
       } catch (e) {
         if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
@@ -267,22 +291,25 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       }
     })();
     return () => { loadGeneration.current++; };
-  }, [open, cwd, client, refresh]);
+  }, [open, cwd, client, refresh, reconcileStaleCreate]);
 
   if (!open) return null;
-  const currentProject = shellsCwd === cwd;
-  const visibleShells = currentProject ? shells : [];
-  const active = visibleShells.find((s) => s.id === activeId) || visibleShells[0] || null;
+  const currentProject = snapshot?.cwd === cwd;
+  const visibleShells = currentProject ? snapshot.shells : [];
+  const active = visibleShells.find((sh) => sh.id === activeId) || visibleShells[0] || null;
 
   const newShell = async () => {
     const forCwd = cwd;
     const generation = loadGeneration.current;
     try {
       const created = await client.createShell(forCwd);
-      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
-      setShells((cur) => mergeCreatedShell(cur, shellsCwdRef.current, forCwd, created.shell));
-      ownShells(forCwd);
-      setActiveId(created.shell.id);
+      mutationSeq.current++;
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        reconcileStaleCreate(forCwd);
+        return;
+      }
+      setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
+      selectShell(created.shell.id);
       setError(null);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not start shell", "error");
@@ -295,12 +322,17 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     setConfirm(null);
     try {
       await client.killShell(id);
+      mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
-      setShells((cur) => {
-        const next = cur.filter((s) => s.id !== id);
-        if (activeId === id) setActiveId(next[0]?.id ?? null);
-        return next;
-      });
+      setSnapshot((cur) => (cur?.cwd === forCwd
+        ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) }
+        : cur));
+      // only fall back when the closed shell is STILL selected; a newer
+      // selection made while the kill was in flight wins
+      if (activeIdRef.current === id) {
+        const next = visibleShells.filter((sh) => sh.id !== id);
+        selectShell(next[0]?.id ?? null);
+      }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not close shell", "error");
     }
@@ -312,9 +344,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     setConfirm(null);
     try {
       const r = await client.restartShell(id);
+      mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
-      setShells((cur) => cur.map((s) => (s.id === id ? r.shell : s)));
-      setActiveId(id);
+      setSnapshot((cur) => (cur?.cwd === forCwd
+        ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) }
+        : cur));
+      selectShell(id);
       setRestartNonce((n) => n + 1); // remount terminal: fresh scrollback
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not restart shell", "error");
@@ -334,11 +369,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     // track the live height locally: persisting the `height` closure on
     // pointerup saved the pre-drag value, so resize never stuck
     let current = startH;
+    const pointerId = e.pointerId;
     const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       current = shellHeightFromDrag(startY, startH, ev.clientY, window.innerHeight);
       setHeight(current);
     };
-    const finish = () => {
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
@@ -382,7 +420,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         <div className="project-shell-tabs" role="tablist" aria-label="Shell tabs">
           {visibleShells.map((s, i) => (
             <span key={s.id} className={`project-shell-tab ${active?.id === s.id ? "active" : ""}`}>
-              <button role="tab" aria-selected={active?.id === s.id} onClick={() => setActiveId(s.id)}
+              <button role="tab" aria-selected={active?.id === s.id} onClick={() => selectShell(s.id)}
                 title={`${s.shell} · ${s.cwd} · ${s.status}${s.pid ? ` · pid ${s.pid}` : ""}`}>
                 <i className={`shell-dot ${s.status}`} />
                 {s.title} {visibleShells.length > 1 ? i + 1 : ""} · {s.shell}
@@ -426,7 +464,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           client={client}
           shell={active}
           registerTerm={(t) => { termRef.current = t; }}
-          onExit={(id, exitCode) => setShells((cur) => cur.map((s) => (s.id === id ? { ...s, status: "exited", exitCode, pid: null } : s)))}
+          onExit={(id, exitCode) => setSnapshot((cur) => (cur ? { cwd: cur.cwd, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited" as const, exitCode, pid: null } : sh)) } : cur))}
         />
       )}
       {active && (
