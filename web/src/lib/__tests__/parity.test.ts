@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { activeAgentsSummary, subagentDetailRows, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, GIT_POLL_TIMEOUT_MS, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
+import { activeAgentsSummary, subagentDetailRows, bindTodoSnapshot, changedSummary, dayBucket, fetchBounded, fetchBoundedJson, gitEnabled, GIT_POLL_TIMEOUT_MS, resetGitCapabilityCache, groupByDay, LatestPoll, todosExpandedFor, todoSummary, visibleTodos } from "../parity";
 
 describe("ZWUI-106 parity summaries", () => {
   it("todo chip label mirrors desktop In progress x/y", () => {
@@ -236,5 +236,44 @@ describe("subagentDetailRows", () => {
     expect(subagentDetailRows({ id: "s2", status: "completed" }, 0)).toEqual([{ label: "Status", value: "completed" }]);
     expect(subagentDetailRows({ id: "s4", status: "running", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(true);
     expect(subagentDetailRows({ id: "s3", status: "completed", createdAt: 50000 }, 100000).some((r) => r.label === "Running for")).toBe(false);
+  });
+});
+
+describe("git capability discovery", () => {
+  const jsonRes = (status: number, body: unknown) =>
+    ({ ok: status < 300, status, json: async () => body, body: null }) as unknown as Response;
+
+  it("caches a definitive answer per token (one probe, no status polling)", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: false }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(String(f.mock.calls[0][0])).toBe("/api/git/capability");
+  });
+
+  it("enabled=true passes through; a different token re-probes", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: true }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(true);
+    expect(await gitEnabled(f as typeof fetch, "tok-b")).toBe(true);
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it("404 (pre-capability server) reads disabled and is cached", async () => {
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(404, { error: "not found" }));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("transient failure is NOT cached: next call retries and can succeed", async () => {
+    resetGitCapabilityCache();
+    let n = 0;
+    const f = vi.fn(async () => (++n === 1 ? jsonRes(500, {}) : jsonRes(200, { enabled: true })));
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(true);
+    expect(f).toHaveBeenCalledTimes(2);
   });
 });

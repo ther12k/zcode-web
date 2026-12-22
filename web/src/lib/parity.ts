@@ -125,6 +125,39 @@ export async function fetchBoundedJson<T>(
   });
 }
 
+/** Git capability discovery: ask /api/git/capability once per token
+ *  instead of polling /api/git/status into a 403 on deployments where
+ *  ZCODE_ENABLE_GIT is off. Only a definitive answer is cached — a
+ *  network/auth failure returns false for this call but is retried on
+ *  the next mount, so a transient error never hides git for the tab's
+ *  lifetime. An old server without the endpoint (404) reads disabled. */
+const gitCapabilityCache = new Map<string, Promise<boolean>>();
+export function gitEnabled(fetchFn: typeof fetch, token: string): Promise<boolean> {
+  const cached = gitCapabilityCache.get(token);
+  if (cached) return cached;
+  const probe = (async (): Promise<boolean> => {
+    try {
+      const j = await fetchBoundedJson<{ enabled?: boolean }>(
+        fetchFn, "/api/git/capability",
+        { headers: { authorization: `Bearer ${token}` } },
+        GIT_POLL_TIMEOUT_MS,
+      );
+      return j.enabled === true;
+    } catch (e) {
+      // 404 = pre-capability server: definitively no git API to poll.
+      if (e instanceof Error && e.message === "404") return false;
+      gitCapabilityCache.delete(token);
+      return false;
+    }
+  })();
+  gitCapabilityCache.set(token, probe);
+  return probe;
+}
+/** Test-only: drop cached capability answers. */
+export function resetGitCapabilityCache(): void {
+  gitCapabilityCache.clear();
+}
+
 export function todoSummary(todos: TodoItem[] | null | undefined): TodoSummary | null {
   if (!todos || todos.length === 0) return null;
   const done = todos.filter((t) => t.status === "completed").length;

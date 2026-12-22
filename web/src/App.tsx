@@ -27,7 +27,7 @@ const ToolsDialog = lazy(() => import("./components/InfoDialogs").then((m) => ({
 const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((m) => ({ default: m.AnalyticsDialog })));
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
-import { groupByDay } from "./lib/parity";
+import { gitEnabled, groupByDay } from "./lib/parity";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
 import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
@@ -424,10 +424,15 @@ export function App() {
   // statusbar branch chip (only when the read-only git capability is enabled)
   useEffect(() => {
     let alive = true;
-    void fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
+    // capability first: no status fetch (and no console 403) when the
+    // deployment has the git API disabled
+    void gitEnabled(fetch, token)
+      .then((enabled) => enabled && alive
+        ? fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
+        : null)
       // always consume the body: an unread fetch body keeps the request
       // in-flight in Chromium and breaks networkidle-based waits
-      .then((r) => r.json().catch(() => null))
+      .then((r) => (r ? r.json().catch(() => null) : null))
       .then((j) => { if (!alive) return; setBranch(j?.branch || null); setGitRemote(j?.remote ?? null); })
       .catch(() => {});
     return () => { alive = false; };

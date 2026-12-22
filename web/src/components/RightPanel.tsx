@@ -12,6 +12,7 @@ import { WorkflowArtifactsTab } from "./WorkflowArtifacts";
 import { issueKey, type IssueIdentity, type ScannedIssueRef } from "../lib/issueRefs";
 import type { ApiClient, TodoItem } from "../api/client";
 import { DiffViewerModal, parseUnifiedDiff, type ParsedDiff } from "./DiffViewer";
+import { gitEnabled } from "../lib/parity";
 
 type Tab = "overview" | "preview" | "code" | "changes" | "issues" | "workflow";
 
@@ -439,6 +440,13 @@ function ChangesTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number 
     let alive = true;
     void (async () => {
       try {
+        // capability first: disabled deployments render the honest
+        // disabled panel without a 403 in the console
+        const token = localStorage.getItem("zcode-web-token") || "";
+        if (!(await gitEnabled(fetch, token))) {
+          if (alive) setEnabled(false);
+          return;
+        }
         const r = await fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: authHeaders() });
         const j = await r.json();
         if (!alive) return;
