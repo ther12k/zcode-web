@@ -208,6 +208,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // switch must never render or act on the previous project's shells
   const [snapshot, setSnapshot] = useState<{ cwd: string; shells: ProjectShellInfo[] } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const snapshotRef = useRef<{ cwd: string; shells: ProjectShellInfo[] } | null>(null);
   const [capability, setCapability] = useState<ShellCapability | null>(null);
   const [error, setError] = useState<string | null>(null);
   // error ownership scoped independently: a failed load for project B must
@@ -233,6 +234,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const listSeq = useRef(0);
   const listSuccessSeq = useRef(0);
   const killedIds = useRef<Set<string>>(new Set());
+  snapshotRef.current = snapshot;
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -316,12 +318,16 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           }
           mutationSeq.current++;
           if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+            if (!killedIds.current.has(created.shell.id)) setSnapshot((cur) => (cur?.cwd === forCwd
+              ? { cwd: forCwd, shells: mergeCreatedShell(cur.shells, cur.cwd, forCwd, created.shell) } : cur));
             reconcileStaleMutation(forCwd);
             return;
           }
           if (!killedIds.current.has(created.shell.id)) {
             setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
-            if (!activeIdRef.current) selectShell(created.shell.id); // don't steal explicit selection
+            const cur = snapshotRef.current;
+            const validSelection = cur?.cwd === forCwd && cur.shells.some((sh) => sh.id === activeIdRef.current);
+            if (!validSelection) selectShell(created.shell.id); // preserve only valid current-project selection
           }
         }
       } catch (e) {
@@ -347,6 +353,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       const created = await client.createShell(forCwd);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        if (!killedIds.current.has(created.shell.id)) setSnapshot((cur) => (cur?.cwd === forCwd
+          ? { cwd: forCwd, shells: mergeCreatedShell(cur.shells, cur.cwd, forCwd, created.shell) } : cur));
         reconcileStaleMutation(forCwd);
         return;
       }
