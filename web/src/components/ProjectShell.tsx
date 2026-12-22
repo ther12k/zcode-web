@@ -229,6 +229,9 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const committedCloses = useRef<Set<string>>(new Set());
   const shellMutationSeq = useRef<Map<string, number>>(new Map());
   const resizeOwner = useRef<number | null>(null);
+  const pendingRestartIds = useRef<Set<string>>(new Set());
+  const listSeq = useRef(0);
+  const listSuccessSeq = useRef(0);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -241,6 +244,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const mutationSeq = useRef(0);
 
   const refresh = useCallback(async (forCwd: string, generation: number) => {
+    const myListSeq = ++listSeq.current;
+    try {
     for (;;) {
       const seqAtRequest = mutationSeq.current;
       const r = await client.shells(forCwd);
@@ -248,7 +253,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       if (mutationSeq.current !== seqAtRequest) continue; // superseded snapshot: refetch
       setSnapshot({ cwd: forCwd, shells: r.shells });
       setCapability(r.capability);
+      listSuccessSeq.current = Math.max(listSuccessSeq.current, myListSeq);
+      setError(null); // authoritative success clears obsolete list failure
       return r;
+    }
+    } catch (e) {
+      (e as { __listSeq?: number }).__listSeq = myListSeq;
+      throw e;
     }
   }, [client]);
 
@@ -267,6 +278,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       // a newer generation already installed authoritative state: the old
       // failure must not overwrite it or surface an obsolete error
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
+      if (((e as { __listSeq?: number }).__listSeq ?? 0) < listSuccessSeq.current) return;
       applyKnown?.(); // confirmed mutation must not stay silently stale
       if (cwdRef.current === forCwd) {
         setErrorCwd(forCwd);
@@ -308,7 +320,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           selectShell(created.shell.id);
         }
       } catch (e) {
-        if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)
+          && ((e as { __listSeq?: number }).__listSeq ?? Infinity) >= listSuccessSeq.current) {
           setErrorCwd(forCwd);
           setError(e instanceof Error ? e.message : "shell unavailable");
         }
@@ -354,8 +367,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         // confirmed deletion applied immediately, independent of refetch fate
-        setSnapshot((cur) => (cur?.cwd === forCwd
-          ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) } : cur));
+        setSnapshot((cur) => {
+          if (cur?.cwd !== forCwd) return cur;
+          const shells = cur.shells.filter((sh) => sh.id !== id);
+          if (activeIdRef.current === id) selectShell(shells[0]?.id ?? null);
+          return { cwd: forCwd, shells };
+        });
         reconcileStaleMutation(forCwd);
         return;
       }
@@ -380,10 +397,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     const forCwd = cwd;
     const generation = loadGeneration.current;
     setConfirm(null);
+    if (pendingRestartIds.current.has(id)) return; // serialize per shell
+    pendingRestartIds.current.add(id);
+    const mySeq = ++mutationSeq.current;
+    shellMutationSeq.current.set(id, mySeq);
     try {
       const r = await client.restartShell(id);
-      const mySeq = ++mutationSeq.current;
-      shellMutationSeq.current.set(id, mySeq);
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         // stale restart: refetch metadata AND remount the affected terminal
         // (fresh scrollback/stream) if it is still the selected one
@@ -401,6 +420,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       if (activeIdRef.current === id) setRestartNonce((n) => n + 1); // preserve newer selection
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not restart shell", "error");
+    } finally {
+      pendingRestartIds.current.delete(id);
     }
   };
 
@@ -515,7 +536,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           client={client}
           shell={active}
           registerTerm={(t) => { termRef.current = t; }}
-          onExit={(id, exitCode) => { mutationSeq.current++; setSnapshot((cur) => (cur ? { cwd: cur.cwd, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited" as const, exitCode, pid: null } : sh)) } : cur)); }}
+          onExit={(id, exitCode) => { shellMutationSeq.current.set(id, ++mutationSeq.current); setSnapshot((cur) => (cur ? { cwd: cur.cwd, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited" as const, exitCode, pid: null } : sh)) } : cur)); }}
         />
       )}
       {active && (

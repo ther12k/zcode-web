@@ -345,4 +345,47 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(localStorage.getItem("zcode-shell-height")).not.toBe("500");
     fireEvent.pointerUp(window, { pointerId: 1, clientY: 500 });
   });
+
+  it("overlapping restarts for same shell are serialized", async () => {
+    const { client, raw, lists, restarts } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    expect(raw.restartShell).toHaveBeenCalledTimes(1);
+    await act(async () => restarts[0].resolve({ shell: { ...shell("a1", "/a"), pid: 222 } }));
+  });
+
+  it("stale close repairs active selection; restart of fallback tab remounts", async () => {
+    const { client, raw, lists, kills, restarts } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    view.rerender(drawer(client, "/a", false)); view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => lists.get("/a")![2].reject(new Error("net")));
+    expect(screen.getByRole("tab", { name: /a2/ }).getAttribute("aria-selected")).toBe("true");
+    const tickets = raw.shellTicket.mock.calls.length;
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    await act(async () => restarts[0].resolve({ shell: shell("a2", "/a") }));
+    expect(raw.shellTicket.mock.calls.length).toBeGreaterThan(tickets);
+  });
+
+  it("superseded opening failure does not override successful reconciliation", async () => {
+    const { client, lists, creates } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto-create pending
+    view.rerender(drawer(client, "/a", false)); view.rerender(drawer(client, "/a", true));
+    // lists[1] opening pending; auto-create completes stale -> reconcile lists[2]
+    await act(async () => creates[0].resolve({ shell: shell("a1", "/a") }));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("a1", "/a")])));
+    await act(async () => lists.get("/a")![1].reject(new Error("obsolete")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("tab", { name: /a1/ })).toBeTruthy();
+  });
 });
