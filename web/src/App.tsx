@@ -27,7 +27,7 @@ const ToolsDialog = lazy(() => import("./components/InfoDialogs").then((m) => ({
 const AnalyticsDialog = lazy(() => import("./components/AnalyticsDialog").then((m) => ({ default: m.AnalyticsDialog })));
 import type { IssueIdentity, ScannedIssueRef } from "./lib/issueRefs";
 import { effectivePanelWidth } from "./lib/layout";
-import { gitEnabled, GIT_CAPABILITY_TTL_MS, GIT_CAPABILITY_UNKNOWN_RETRY_MS, groupByDay, handleGitStatusForbidden, scopedGitBranch, type ScopedGitBranch } from "./lib/parity";
+import { gitCapabilityRetryDelayMs, gitEnabled, GIT_CAPABILITY_TTL_MS, GIT_CAPABILITY_UNKNOWN_RETRY_MS, groupByDay, handleGitStatusForbidden, scopedGitBranch, type ScopedGitBranch } from "./lib/parity";
 import { activeRunCount, activeRunSessionIds, subscribeRuns } from "./state/runManager";
 import { realtime, subscribeRealtimeStatus, getRealtimeSnapshot } from "./state/realtime";
 import type { TodoItem } from "./api/client";
@@ -445,18 +445,21 @@ export function App() {
             if (retriesLeft > 0) schedule(GIT_CAPABILITY_UNKNOWN_RETRY_MS, retriesLeft - 1);
             return;
           }
-          if (cap === "disabled") { schedule(GIT_CAPABILITY_TTL_MS, 3); return; }
+          if (cap === "disabled") { setGitScope(null); schedule(gitCapabilityRetryDelayMs(token), 3); return; }
           const r = await fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } });
           if (r.status === 403) {
             void r.body?.cancel().catch(() => {});
             await handleGitStatusForbidden(fetch, token).catch(() => "unknown");
-            if (alive) schedule(GIT_CAPABILITY_TTL_MS, 3);
+            if (alive) { setGitScope(null); schedule(gitCapabilityRetryDelayMs(token), 3); }
             return;
           }
           // always consume the body (networkidle waits)
           const j = await r.json().catch(() => null);
           if (!alive) return;
           setGitScope(j ? { cwd, token, branch: j.branch || null, remote: j.remote ?? null } : null);
+          // same-scope freshness: bounded TTL refresh clears the chip
+          // if a rollout disables git (probe first, no status spam)
+          schedule(GIT_CAPABILITY_TTL_MS, 3);
         })
         .catch(() => {});
     };

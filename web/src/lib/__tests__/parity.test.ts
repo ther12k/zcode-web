@@ -330,3 +330,20 @@ describe("scopedGitBranch (Dot PR70 R2 P2)", () => {
     expect(scopedGitBranch(null, "/b", "tok")).toEqual({ branch: null, remote: null });
   });
 });
+
+describe("gitCapabilityRetryDelayMs (Astra PR70 timing)", () => {
+  const jsonRes = (status: number, body: unknown) =>
+    ({ ok: status < 300, status, json: async () => body, body: null }) as unknown as Response;
+  it("late consumption of cached disabled does not stack a full TTL", async () => {
+    const { gitCapabilityRetryDelayMs } = await import("../parity");
+    resetGitCapabilityCache();
+    const f = vi.fn(async () => jsonRes(200, { enabled: false }));
+    const t0 = Date.now();
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    // consumer arriving 45s later schedules ~15s, not another 60s
+    const delay = gitCapabilityRetryDelayMs("tok-a", t0 + 45_000);
+    expect(delay).toBeGreaterThan(10_000);
+    expect(delay).toBeLessThanOrEqual(15_000);
+    expect(gitCapabilityRetryDelayMs("nope")).toBe(0);
+  });
+});

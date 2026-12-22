@@ -175,6 +175,15 @@ export function gitEnabled(fetchFn: typeof fetch, token: string, now: number = D
 }
 /** Drop the cached answer (e.g. status just returned 403 after a
  *  rollout): the next gitEnabled call re-probes immediately. */
+/** Ms until the cached answer for token expires (0 if none/expired).
+ *  Consumers schedule re-probe by THIS, not a fresh full TTL, so UI
+ *  recovery after a rollout is bounded by one TTL from the probe —
+ *  late consumption of a cached disabled answer cannot stack delays. */
+export function gitCapabilityRetryDelayMs(token: string, now: number = Date.now()): number {
+  const cached = gitCapabilityCache.get(token);
+  if (!cached || !Number.isFinite(cached.expiresAt)) return 0;
+  return Math.max(0, cached.expiresAt - now);
+}
 export function invalidateGitCapability(token: string): void {
   gitCapabilityCache.delete(token);
 }
