@@ -219,7 +219,9 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try { return storedShellHeight(localStorage.getItem(SHELL_HEIGHT_STORAGE_KEY), window.innerHeight); } catch { return clampShellHeight(300, window.innerHeight); }
   });
   const termRef = useRef<Terminal | null>(null);
-  const autoCreatedFor = useRef<string | null>(null);
+  // per-project auto-create attempts: A->B->A must not duplicate A's pending
+  // auto-create, and an explicit last-tab close suppresses reopen auto-create
+  const autoCreateAttempted = useRef<Set<string>>(new Set());
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -246,7 +248,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // A creation that completed after its generation ended still exists
   // server-side; if its project is shown again, refetch so it is
   // discoverable instead of silently dropped (no duplicate creation).
-  const reconcileStaleCreate = useCallback((forCwd: string) => {
+  const reconcileStaleMutation = useCallback((forCwd: string) => {
     if (!openRef.current || cwdRef.current !== forCwd) return;
     const generation = loadGeneration.current;
     void refresh(forCwd, generation).then((r) => {
@@ -270,14 +272,20 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         if (r.shells.length) {
           selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
             ? activeIdRef.current : r.shells[0].id);
-        } else if (r.capability.available && autoCreatedFor.current !== forCwd) {
+        } else if (r.capability.available && !autoCreateAttempted.current.has(forCwd)) {
           // opening the drawer on a project with no shell starts one,
           // like the desktop terminal; killing the last tab does not loop
-          autoCreatedFor.current = forCwd;
-          const created = await client.createShell(forCwd);
+          autoCreateAttempted.current.add(forCwd);
+          let created;
+          try {
+            created = await client.createShell(forCwd);
+          } catch (e) {
+            autoCreateAttempted.current.delete(forCwd); // failure may retry on reopen
+            throw e;
+          }
           mutationSeq.current++;
           if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-            reconcileStaleCreate(forCwd);
+            reconcileStaleMutation(forCwd);
             return;
           }
           setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
@@ -291,7 +299,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       }
     })();
     return () => { loadGeneration.current++; };
-  }, [open, cwd, client, refresh, reconcileStaleCreate]);
+  }, [open, cwd, client, refresh, reconcileStaleMutation]);
 
   if (!open) return null;
   const currentProject = snapshot?.cwd === cwd;
@@ -305,7 +313,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       const created = await client.createShell(forCwd);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-        reconcileStaleCreate(forCwd);
+        reconcileStaleMutation(forCwd);
         return;
       }
       setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
@@ -323,7 +331,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try {
       await client.killShell(id);
       mutationSeq.current++;
-      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
+      autoCreateAttempted.current.add(forCwd); // explicit close: no auto-recreate
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        reconcileStaleMutation(forCwd);
+        return;
+      }
       setSnapshot((cur) => (cur?.cwd === forCwd
         ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) }
         : cur));
@@ -345,7 +357,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try {
       const r = await client.restartShell(id);
       mutationSeq.current++;
-      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        reconcileStaleMutation(forCwd);
+        return;
+      }
       setSnapshot((cur) => (cur?.cwd === forCwd
         ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) }
         : cur));
@@ -464,7 +479,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           client={client}
           shell={active}
           registerTerm={(t) => { termRef.current = t; }}
-          onExit={(id, exitCode) => setSnapshot((cur) => (cur ? { cwd: cur.cwd, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited" as const, exitCode, pid: null } : sh)) } : cur))}
+          onExit={(id, exitCode) => { mutationSeq.current++; setSnapshot((cur) => (cur ? { cwd: cur.cwd, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited" as const, exitCode, pid: null } : sh)) } : cur)); }}
         />
       )}
       {active && (

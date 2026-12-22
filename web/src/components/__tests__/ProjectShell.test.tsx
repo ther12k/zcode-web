@@ -35,6 +35,7 @@ function makeClient() {
   const lists = new Map<string, ReturnType<typeof deferred>[]>();
   const creates: ReturnType<typeof deferred>[] = [];
   const kills: ReturnType<typeof deferred>[] = [];
+  const restarts: ReturnType<typeof deferred>[] = [];
   const client = {
     shells: vi.fn((cwd: string) => {
       const d = deferred();
@@ -47,12 +48,12 @@ function makeClient() {
       return d.promise;
     }),
     killShell: vi.fn(() => { const d = deferred(); kills.push(d); return d.promise; }),
-    restartShell: vi.fn(async (id: string) => ({ shell: shell(id, "/a") })),
+    restartShell: vi.fn((id: string) => { const d = deferred(); restarts.push(d); return d.promise; }),
     shellTicket: vi.fn(async () => "ticket"),
     shellInput: vi.fn(async () => ({})),
     shellResize: vi.fn(async () => ({})),
   };
-  return { client: client as unknown as ApiClient, raw: client, lists, creates, kills };
+  return { client: client as unknown as ApiClient, raw: client, lists, creates, kills, restarts };
 }
 
 const drawer = (client: ApiClient, cwd: string, open = true) => (
@@ -180,5 +181,48 @@ describe("ProjectShellDrawer project fencing", () => {
     render(drawer(client, "/a"));
     expect((screen.getByLabelText("Project shell") as HTMLElement).style.height).toBe("400px");
     localStorage.removeItem("zcode-shell-height");
+  });
+
+  it("stale kill success after reopen list reconciles away the killed tab", async () => {
+    const { client, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" })); // kill pending
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")]))); // pre-kill snapshot installed
+    await act(async () => kills[0].resolve({})); // stale success -> reconcile refetch
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [])));
+    expect(screen.queryByRole("tab", { name: /a1/ })).toBeNull();
+  });
+
+  it("A→B→A empty projects issue exactly one auto-create for A", async () => {
+    const { client, raw, lists, creates } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // A auto pending
+    view.rerender(drawer(client, "/b"));
+    await act(async () => lists.get("/b")![0].resolve(listOk("/b", []))); // B auto pending
+    view.rerender(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // still empty, A auto pending
+    expect(raw.createShell.mock.calls.filter((c: unknown[]) => c[0] === "/a")).toHaveLength(1);
+    await act(async () => creates[0].resolve({ shell: shell("autoA", "/a") }));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("autoA", "/a")])));
+    expect(screen.getByText(/autoA/)).toBeTruthy();
+  });
+
+  it("explicit last close during opening refresh is not auto-recreated", async () => {
+    const { client, raw, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true)); // refresh pending, retained tab visible
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")]))); // stale -> refetch
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [])));
+    expect(raw.createShell).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "New shell" })).toBeTruthy();
   });
 });
