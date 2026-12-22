@@ -226,6 +226,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // must not erase it; pending closes already suppress auto-recreate
   const explicitCloseSuppressed = useRef<Set<string>>(new Set());
   const pendingCloses = useRef<Map<string, number>>(new Map());
+  const committedCloses = useRef<Set<string>>(new Set());
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -261,6 +262,9 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           ? activeIdRef.current : r.shells[0].id);
       }
     }).catch((e) => {
+      // a newer generation already installed authoritative state: the old
+      // failure must not overwrite it or surface an obsolete error
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
       applyKnown?.(); // confirmed mutation must not stay silently stale
       if (cwdRef.current === forCwd) {
         setErrorCwd(forCwd);
@@ -344,6 +348,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     pendingCloses.current.set(forCwd, (pendingCloses.current.get(forCwd) ?? 0) + 1);
     try {
       await client.killShell(id);
+      committedCloses.current.add(forCwd); // a later failed duplicate cannot undo this
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         reconcileStaleMutation(forCwd, () => setSnapshot((cur) => (cur?.cwd === forCwd
@@ -360,7 +365,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         selectShell(next[0]?.id ?? null);
       }
     } catch (e) {
-      if ((pendingCloses.current.get(forCwd) ?? 1) <= 1) explicitCloseSuppressed.current.delete(forCwd);
+      if ((pendingCloses.current.get(forCwd) ?? 1) <= 1 && !committedCloses.current.has(forCwd)) explicitCloseSuppressed.current.delete(forCwd);
       onNotify(e instanceof Error ? e.message : "could not close shell", "error");
     } finally {
       pendingCloses.current.set(forCwd, Math.max(0, (pendingCloses.current.get(forCwd) ?? 1) - 1));

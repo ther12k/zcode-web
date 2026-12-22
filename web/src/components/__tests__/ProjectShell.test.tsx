@@ -179,6 +179,26 @@ describe("ProjectShellDrawer project fencing", () => {
     await act(async () => kills[0].resolve({}));
   });
 
+  it("failed duplicate close cannot erase committed close intent", async () => {
+    const { client, raw, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" })); // K1 pending
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" })); // K2 pending
+    await act(async () => kills[0].resolve({})); // K1 succeeds
+    await act(async () => kills[1].reject(new Error("already gone"))); // K2 fails
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    const last = lists.get("/a")!.length - 1;
+    await act(async () => lists.get("/a")![last].resolve(listOk("/a", [])));
+    expect(raw.createShell).not.toHaveBeenCalled();
+  });
+
   it("second pointer cannot resize or finish the drag; height persists", async () => {
     const { client, lists } = makeClient();
     const view = render(drawer(client, "/a"));
