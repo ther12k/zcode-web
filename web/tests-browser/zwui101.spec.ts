@@ -29,7 +29,7 @@ test("queued send chip visible + survives refresh (ZWUI-101)", async ({ page }) 
   const auth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
   const chat = (text: string) => fetch(`${BASE}/api/chat`, {
     method: "POST", headers: auth,
-    body: JSON.stringify({ text, sessionId: sid, cwd: wsRoot, mode: "plan" }),
+    body: JSON.stringify({ text, sessionId: sid, cwd: wsRoot, mode: "plan", model: "zai/glm-5.3-flash", reasoningLevel: "enabled" }),
   });
   const r1 = await chat("slowfirst active turn");
   expect(r1.status).toBe(202);
@@ -48,12 +48,15 @@ test("queued send chip visible + survives refresh (ZWUI-101)", async ({ page }) 
   await expect(chip).toBeVisible({ timeout: 8000 });
   await expect(chip).toContainText("#1");
   await expect(chip).toContainText("plan");
+  await expect(chip).toContainText("zai/glm-5.3-flash");
+  await expect(chip).toContainText("enabled");
   await page.screenshot({ path: "/tmp/zwui101-queued-chip.png" });
 
   // refresh: chip comes from server state, not tab memory
   await page.reload();
-  await expect(page.locator(".queued-prompt-chip", { hasText: "queued follow-up visible" }))
-    .toBeVisible({ timeout: 8000 });
+  const chipAfter = page.locator(".queued-prompt-chip", { hasText: "queued follow-up visible" });
+  await expect(chipAfter).toBeVisible({ timeout: 8000 });
+  await expect(chipAfter).toContainText("zai/glm-5.3-flash");
 
   // cleanup: cancel queued + active so the shared server settles
   await fetch(`${BASE}/api/jobs/${j2.jobId}/cancel`, { method: "POST", headers: auth });
