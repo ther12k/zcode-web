@@ -427,7 +427,7 @@ export function App() {
     // capability first: no status fetch (and no console 403) when the
     // deployment has the git API disabled
     void gitEnabled(fetch, token)
-      .then((enabled) => enabled && alive
+      .then((cap) => cap === "enabled" && alive
         ? fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } })
         : null)
       // always consume the body: an unread fetch body keeps the request

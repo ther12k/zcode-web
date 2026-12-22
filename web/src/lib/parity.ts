@@ -131,23 +131,25 @@ export async function fetchBoundedJson<T>(
  *  network/auth failure returns false for this call but is retried on
  *  the next mount, so a transient error never hides git for the tab's
  *  lifetime. An old server without the endpoint (404) reads disabled. */
-const gitCapabilityCache = new Map<string, Promise<boolean>>();
-export function gitEnabled(fetchFn: typeof fetch, token: string): Promise<boolean> {
+export type GitCapability = "enabled" | "disabled" | "unknown";
+const gitCapabilityCache = new Map<string, Promise<GitCapability>>();
+export function gitEnabled(fetchFn: typeof fetch, token: string): Promise<GitCapability> {
   const cached = gitCapabilityCache.get(token);
   if (cached) return cached;
-  const probe = (async (): Promise<boolean> => {
+  const probe = (async (): Promise<GitCapability> => {
     try {
       const j = await fetchBoundedJson<{ enabled?: boolean }>(
         fetchFn, "/api/git/capability",
         { headers: { authorization: `Bearer ${token}` } },
         GIT_POLL_TIMEOUT_MS,
       );
-      return j.enabled === true;
+      return j.enabled === true ? "enabled" : "disabled";
     } catch (e) {
       // 404 = pre-capability server: definitively no git API to poll.
-      if (e instanceof Error && e.message === "404") return false;
+      if (e instanceof Error && e.message === "404") return "disabled";
+      // transient: NOT disabled — callers must retry, never latch off
       gitCapabilityCache.delete(token);
-      return false;
+      return "unknown";
     }
   })();
   gitCapabilityCache.set(token, probe);

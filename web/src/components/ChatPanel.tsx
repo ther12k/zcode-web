@@ -217,8 +217,13 @@ export function ChatPanel({
       const token = localStorage.getItem("zcode-web-token") || "";
       // capability first: a disabled git API stops the poll instead of
       // logging a 403 every 15s; the chip stays hidden (never fabricated)
-      void gitEnabled(fetch, token).then((enabled) => {
-        if (!enabled) { gitOff = true; poll.finish(seq); if (poll.isCurrent(seq)) setChanged(null); return; }
+      void gitEnabled(fetch, token).then((cap) => {
+        if (cap !== "enabled") {
+          // disabled latches the poll off; unknown (transient) retries
+          // on the next tick without remounting
+          if (cap === "disabled") gitOff = true;
+          poll.finish(seq); if (poll.isCurrent(seq)) setChanged(null); return;
+        }
         void fetchBoundedJson<{ entries?: { status: string; path: string }[]; stats?: { insertions: number; deletions: number } | null }>(fetch, `/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: { authorization: `Bearer ${token}` } }, GIT_POLL_TIMEOUT_MS, controller.signal)
           .then((j) => { if (poll.isCurrent(seq)) setChanged({ entries: j.entries || [], stats: j.stats ?? null }); })
           .catch(() => { if (poll.isCurrent(seq)) setChanged(null); })

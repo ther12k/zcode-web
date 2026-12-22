@@ -443,8 +443,14 @@ function ChangesTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number 
         // capability first: disabled deployments render the honest
         // disabled panel without a 403 in the console
         const token = localStorage.getItem("zcode-web-token") || "";
-        if (!(await gitEnabled(fetch, token))) {
+        const cap = await gitEnabled(fetch, token);
+        if (cap === "disabled") {
           if (alive) setEnabled(false);
+          return;
+        }
+        if (cap === "unknown") {
+          // transient probe failure is not "disabled" — say so honestly
+          if (alive) { setEnabled(true); setError("Could not check git capability — reopen the tab to retry."); }
           return;
         }
         const r = await fetch(`/api/git/status?cwd=${encodeURIComponent(cwd)}`, { headers: authHeaders() });

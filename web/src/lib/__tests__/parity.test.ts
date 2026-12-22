@@ -246,8 +246,8 @@ describe("git capability discovery", () => {
   it("caches a definitive answer per token (one probe, no status polling)", async () => {
     resetGitCapabilityCache();
     const f = vi.fn(async () => jsonRes(200, { enabled: false }));
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
     expect(f).toHaveBeenCalledTimes(1);
     expect(String(f.mock.calls[0][0])).toBe("/api/git/capability");
   });
@@ -255,16 +255,16 @@ describe("git capability discovery", () => {
   it("enabled=true passes through; a different token re-probes", async () => {
     resetGitCapabilityCache();
     const f = vi.fn(async () => jsonRes(200, { enabled: true }));
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(true);
-    expect(await gitEnabled(f as typeof fetch, "tok-b")).toBe(true);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-b")).toBe("enabled");
     expect(f).toHaveBeenCalledTimes(2);
   });
 
   it("404 (pre-capability server) reads disabled and is cached", async () => {
     resetGitCapabilityCache();
     const f = vi.fn(async () => jsonRes(404, { error: "not found" }));
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("disabled");
     expect(f).toHaveBeenCalledTimes(1);
   });
 
@@ -272,8 +272,8 @@ describe("git capability discovery", () => {
     resetGitCapabilityCache();
     let n = 0;
     const f = vi.fn(async () => (++n === 1 ? jsonRes(500, {}) : jsonRes(200, { enabled: true })));
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(false);
-    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe(true);
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("unknown");
+    expect(await gitEnabled(f as typeof fetch, "tok-a")).toBe("enabled");
     expect(f).toHaveBeenCalledTimes(2);
   });
 });
