@@ -15,6 +15,12 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { IconButton } from "../ui";
+import {
+  SHELL_HEIGHT_STORAGE_KEY,
+  shellHeightFromDrag,
+  shouldApplyShellResult,
+  storedShellHeight,
+} from "../lib/shellDrawer";
 import type { ApiClient, ProjectShellInfo, ShellCapability } from "../api/client";
 
 const MOBILE_KEYS: { label: string; data: string; title: string }[] = [
@@ -197,57 +203,76 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   onNotify: (text: string, type?: "success" | "error") => void;
 }) {
   const [shells, setShells] = useState<ProjectShellInfo[]>([]);
+  // which project `shells`/`error`/`confirm` belong to; a cwd switch must
+  // never render or act on the previous project's shells (stale-state guard)
+  const [shellsCwd, setShellsCwd] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [capability, setCapability] = useState<ShellCapability | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ kind: "close" | "restart"; id: string } | null>(null);
   const [restartNonce, setRestartNonce] = useState(0);
   const [height, setHeight] = useState<number>(() => {
-    try { return Math.max(180, Math.min(640, Number(localStorage.getItem("zcode-shell-height")) || 300)); } catch { return 300; }
+    try { return storedShellHeight(localStorage.getItem(SHELL_HEIGHT_STORAGE_KEY), window.innerHeight); } catch { return 300; }
   });
   const termRef = useRef<Terminal | null>(null);
   const autoCreatedFor = useRef<string | null>(null);
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+  const loadGeneration = useRef(0);
 
-  const refresh = useCallback(async () => {
-    const r = await client.shells(cwd);
-    setShells(r.shells);
-    setCapability(r.capability);
+  const refresh = useCallback(async (forCwd: string, generation: number) => {
+    const r = await client.shells(forCwd);
+    if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+      setShells(r.shells);
+      setShellsCwd(forCwd);
+      setCapability(r.capability);
+    }
     return r;
-  }, [client, cwd]);
+  }, [client]);
 
   useEffect(() => {
     if (!open) return;
-    let alive = true;
+    const generation = ++loadGeneration.current;
+    const forCwd = cwd;
     setError(null);
+    setConfirm(null);
     void (async () => {
       try {
-        const r = await refresh();
-        if (!alive) return;
+        const r = await refresh(forCwd, generation);
+        if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
         if (r.shells.length) {
           setActiveId((cur) => (cur && r.shells.some((s) => s.id === cur) ? cur : r.shells[0].id));
-        } else if (r.capability.available && autoCreatedFor.current !== cwd) {
+        } else if (r.capability.available && autoCreatedFor.current !== forCwd) {
           // opening the drawer on a project with no shell starts one,
           // like the desktop terminal; killing the last tab does not loop
-          autoCreatedFor.current = cwd;
-          const created = await client.createShell(cwd);
-          if (!alive) return;
+          autoCreatedFor.current = forCwd;
+          const created = await client.createShell(forCwd);
+          if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
           setShells([created.shell]);
+          setShellsCwd(forCwd);
           setActiveId(created.shell.id);
         }
       } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : "shell unavailable");
+        if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+          setShellsCwd(forCwd);
+          setError(e instanceof Error ? e.message : "shell unavailable");
+        }
       }
     })();
-    return () => { alive = false; };
   }, [open, cwd, client, refresh]);
 
   if (!open) return null;
-  const active = shells.find((s) => s.id === activeId) || shells[0] || null;
+  const currentProject = shellsCwd === cwd;
+  const visibleShells = currentProject ? shells : [];
+  const active = visibleShells.find((s) => s.id === activeId) || visibleShells[0] || null;
 
   const newShell = async () => {
+    const forCwd = cwd;
     try {
-      const created = await client.createShell(cwd);
-      setShells((cur) => [...cur, created.shell]);
+      const created = await client.createShell(forCwd);
+      if (cwdRef.current !== forCwd) return; // created server-side; shown on return
+      setShells((cur) => (shellsCwd === forCwd ? [...cur, created.shell] : [created.shell]));
+      setShellsCwd(forCwd);
       setActiveId(created.shell.id);
       setError(null);
     } catch (e) {
@@ -256,9 +281,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   };
 
   const closeShell = async (id: string) => {
+    const forCwd = cwd;
     setConfirm(null);
     try {
       await client.killShell(id);
+      if (cwdRef.current !== forCwd) return;
       setShells((cur) => {
         const next = cur.filter((s) => s.id !== id);
         if (activeId === id) setActiveId(next[0]?.id ?? null);
@@ -270,9 +297,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   };
 
   const restartShell = async (id: string) => {
+    const forCwd = cwd;
     setConfirm(null);
     try {
       const r = await client.restartShell(id);
+      if (cwdRef.current !== forCwd) return;
       setShells((cur) => cur.map((s) => (s.id === id ? r.shell : s)));
       setActiveId(id);
       setRestartNonce((n) => n + 1); // remount terminal: fresh scrollback
@@ -291,17 +320,22 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     e.preventDefault();
     const startY = e.clientY;
     const startH = height;
+    // track the live height locally: persisting the `height` closure on
+    // pointerup saved the pre-drag value, so resize never stuck
+    let current = startH;
     const move = (ev: PointerEvent) => {
-      const next = Math.max(160, Math.min(Math.floor(window.innerHeight * 0.75), startH + (startY - ev.clientY)));
-      setHeight(next);
+      current = shellHeightFromDrag(startY, startH, ev.clientY, window.innerHeight);
+      setHeight(current);
     };
-    const up = () => {
+    const finish = () => {
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      try { localStorage.setItem("zcode-shell-height", String(height)); } catch {}
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      try { localStorage.setItem(SHELL_HEIGHT_STORAGE_KEY, String(current)); } catch {}
     };
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
   };
 
   return (
@@ -333,14 +367,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         <IconButton label="Hide shell drawer (shell keeps running)" onClick={onClose}><X size={13} /></IconButton>
       </header>
 
-      {shells.length > 0 && (
+      {visibleShells.length > 0 && (
         <div className="project-shell-tabs" role="tablist" aria-label="Shell tabs">
-          {shells.map((s, i) => (
+          {visibleShells.map((s, i) => (
             <span key={s.id} className={`project-shell-tab ${active?.id === s.id ? "active" : ""}`}>
               <button role="tab" aria-selected={active?.id === s.id} onClick={() => setActiveId(s.id)}
                 title={`${s.shell} · ${s.cwd} · ${s.status}${s.pid ? ` · pid ${s.pid}` : ""}`}>
                 <i className={`shell-dot ${s.status}`} />
-                {s.title} {shells.length > 1 ? i + 1 : ""} · {s.shell}
+                {s.title} {visibleShells.length > 1 ? i + 1 : ""} · {s.shell}
                 {s.status === "exited" && <small>exited</small>}
               </button>
               <button className="project-shell-tab-close" aria-label={`Close shell tab ${i + 1}`}
@@ -350,7 +384,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         </div>
       )}
 
-      {confirm && (
+      {currentProject && confirm && (
         <div className="project-shell-confirm" role="alertdialog" aria-label={confirm.kind === "close" ? "Close shell?" : "Restart shell?"}>
           <span>{confirm.kind === "close"
             ? "Close this shell? Running processes in it will be killed."
@@ -363,13 +397,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         </div>
       )}
 
-      {error && <p className="project-shell-error" role="alert">{error}</p>}
+      {currentProject && error && <p className="project-shell-error" role="alert">{error}</p>}
       {capability && !capability.available && (
         <p className="project-shell-error" role="alert">
           Project shell unavailable on this server (needs python3 with the pty module). Agent terminal evidence still works.
         </p>
       )}
-      {!active && !error && capability?.available && (
+      {currentProject && !active && !error && capability?.available && (
         <div className="project-shell-empty">
           <p>No shell in this project yet. It runs as you, in <code>{cwd}</code> — separate from agent commands.</p>
           <button className="small-button" onClick={() => void newShell()}>New shell</button>
