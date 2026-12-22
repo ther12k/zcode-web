@@ -1158,7 +1158,7 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     assert.equal(r1.status, 202);
     const j1 = await r1.json();
     assert.equal(j1.queued, false);
-    const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test" });
+    const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test", model: "zai/glm-5.3-flash", mode: "build", reasoningLevel: "enabled" });
     assert.equal(r2.status, 202);
     const j2 = await r2.json();
     assert.equal(j2.queued, true);
@@ -1169,6 +1169,10 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     assert.equal(jq.queue.length, 1);
     assert.equal(jq.queue[0].jobId, j2.jobId);
     assert.match(jq.queue[0].text, /run 2 while busy/);
+    // ZWUI-101 enqueue contract: chosen model/mode/reasoning persist on the queued entry
+    assert.equal(jq.queue[0].model, "zai/glm-5.3-flash");
+    assert.equal(jq.queue[0].mode, "build");
+    assert.equal(jq.queue[0].reasoningLevel, "enabled");
     const rs = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
     assert.equal((await rs.json()).status, "queued");
     const rBad = await chat({ text: "x", sessionId: "sess_busy_test", model: "nope/not-a-model" });
