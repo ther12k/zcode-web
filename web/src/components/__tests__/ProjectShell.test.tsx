@@ -304,4 +304,45 @@ describe("ProjectShellDrawer project fencing", () => {
     await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("a1", "/a")])));
     expect(raw.shellTicket.mock.calls.length).toBeGreaterThan(ticketsBefore + 1);
   });
+
+
+  it("delayed restart preserves newer selection", async () => {
+    const { client, lists, restarts } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    fireEvent.click(screen.getByRole("tab", { name: /a2/ }));
+    await act(async () => restarts[0].resolve({ shell: shell("a1", "/a") }));
+    expect(screen.getByRole("tab", { name: /a2/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("confirmed deletion survives superseded reconciliation + failed reopen", async () => {
+    const { client, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    view.rerender(drawer(client, "/a", false)); view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")])));
+    await act(async () => kills[0].resolve({})); // reconcile lists[2] pending
+    view.rerender(drawer(client, "/a", false));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", []))); // superseded
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![3].reject(new Error("down")));
+    expect(screen.queryByRole("tab", { name: /a1/ })).toBeNull();
+  });
+
+  it("second pointer cannot start its own resize drag", async () => {
+    const { client, lists } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    const sep = screen.getByRole("separator", { name: "Resize shell drawer" });
+    fireEvent.pointerDown(sep, { pointerId: 1, clientY: 500 });
+    fireEvent.pointerDown(sep, { pointerId: 2, clientY: 500 });
+    fireEvent.pointerMove(window, { pointerId: 2, clientY: 300 });
+    fireEvent.pointerUp(window, { pointerId: 2, clientY: 300 });
+    expect(localStorage.getItem("zcode-shell-height")).not.toBe("500");
+    fireEvent.pointerUp(window, { pointerId: 1, clientY: 500 });
+  });
 });

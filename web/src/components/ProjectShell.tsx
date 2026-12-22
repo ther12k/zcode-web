@@ -227,6 +227,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const explicitCloseSuppressed = useRef<Set<string>>(new Set());
   const pendingCloses = useRef<Map<string, number>>(new Map());
   const committedCloses = useRef<Set<string>>(new Set());
+  const shellMutationSeq = useRef<Map<string, number>>(new Map());
+  const resizeOwner = useRef<number | null>(null);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -351,8 +353,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       committedCloses.current.add(forCwd); // a later failed duplicate cannot undo this
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-        reconcileStaleMutation(forCwd, () => setSnapshot((cur) => (cur?.cwd === forCwd
-          ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) } : cur)));
+        // confirmed deletion applied immediately, independent of refetch fate
+        setSnapshot((cur) => (cur?.cwd === forCwd
+          ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) } : cur));
+        reconcileStaleMutation(forCwd);
         return;
       }
       setSnapshot((cur) => (cur?.cwd === forCwd
@@ -378,20 +382,23 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     setConfirm(null);
     try {
       const r = await client.restartShell(id);
-      mutationSeq.current++;
+      const mySeq = ++mutationSeq.current;
+      shellMutationSeq.current.set(id, mySeq);
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         // stale restart: refetch metadata AND remount the affected terminal
         // (fresh scrollback/stream) if it is still the selected one
         if (cwdRef.current === forCwd && activeIdRef.current === id) setRestartNonce((n) => n + 1);
-        reconcileStaleMutation(forCwd, () => setSnapshot((cur) => (cur?.cwd === forCwd
-          ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) } : cur)));
+        reconcileStaleMutation(forCwd, () => {
+          if (shellMutationSeq.current.get(id) !== mySeq) return; // newer restart wins
+          setSnapshot((cur) => (cur?.cwd === forCwd
+            ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) } : cur));
+        });
         return;
       }
       setSnapshot((cur) => (cur?.cwd === forCwd
         ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) }
         : cur));
-      selectShell(id);
-      setRestartNonce((n) => n + 1); // remount terminal: fresh scrollback
+      if (activeIdRef.current === id) setRestartNonce((n) => n + 1); // preserve newer selection
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not restart shell", "error");
     }
@@ -404,6 +411,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   };
 
   const startHeightDrag = (e: React.PointerEvent) => {
+    if (resizeOwner.current !== null) return; // one drag owner only
+    resizeOwner.current = e.pointerId;
     e.preventDefault();
     const startY = e.clientY;
     const startH = height;
@@ -421,6 +430,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
+      resizeOwner.current = null;
       try { localStorage.setItem(SHELL_HEIGHT_STORAGE_KEY, String(current)); } catch {}
     };
     window.addEventListener("pointermove", move);
