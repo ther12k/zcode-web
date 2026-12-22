@@ -1,15 +1,16 @@
 // Right panel — reference structure: panel-tabs + preview (address bar +
-// frame) / code-panel (file-tabs + code-editor) / changes-panel (diff-file
+// frame) / code-panel (file list + code-editor) / changes-panel (diff-file
 // lines). Capability states render as honest empty/clean-tree panels.
 import { useEffect, useMemo, useState } from "react";
 import {
-  CheckCircle2, ChevronDown, CircleDot, Code2, FileCode2, FileDiff, FolderClosed, GitBranch,
+  CheckCircle2, ChevronDown, ChevronRight, CircleDot, Code2, FileCode2, FileDiff, FolderClosed, GitBranch,
   Globe, ListChecks, X, ListTree, LoaderCircle, Maximize2, Minimize2, Monitor, PanelBottom, Play, RefreshCw, Smartphone, Target, Workflow,
 } from "lucide-react";
 import { IconButton, relativeTime } from "../ui";
 import { IssueInspector, useGithubIssue } from "./IssueInspector";
 import { WorkflowArtifactsTab } from "./WorkflowArtifacts";
 import { issueKey, type IssueIdentity, type ScannedIssueRef } from "../lib/issueRefs";
+import { fileBreadcrumbs, projectFilePath } from "../lib/fileTree";
 import type { ApiClient, TodoItem } from "../api/client";
 import { DiffViewerModal, parseUnifiedDiff, type ParsedDiff } from "./DiffViewer";
 import { gitEnabled } from "../lib/parity";
@@ -330,9 +331,6 @@ function PreviewTab({ cwd, mobile, onMobile, cap }: { cwd: string; mobile: boole
 
 function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) {
   const [state, setState] = useState<{ enabled: boolean; unauthorized?: boolean } | null>(null);
-  const [entries, setEntries] = useState<{ name: string; dir: boolean }[] | null>(null);
-  const [openFile, setOpenFile] = useState<{ name: string; content: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   // capability discovery goes through the AUTHENTICATED path — under token
   // protection a bare fetch 401s and the tab must not misread it as "disabled"
@@ -351,35 +349,6 @@ function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) 
     })();
     return () => { alive = false; };
   }, []);
-
-  useEffect(() => {
-    if (!state?.enabled || state.unauthorized || !cwd) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const r = await fetch(`/api/files/list?dir=${encodeURIComponent(cwd)}`, { headers: authHeaders() });
-        const j = await r.json().catch(() => ({}));
-        if (!alive) return;
-        if (!r.ok) { setError(j.error || `listing failed (${r.status})`); setEntries(null); return; }
-        setEntries(j.entries); setError(null);
-      } catch {
-        if (alive) setError("listing failed");
-      }
-    })();
-    return () => { alive = false; };
-  }, [state, cwd, refreshKey]);
-
-  async function open(name: string) {
-    setError(null);
-    try {
-      const r = await fetch(`/api/files/${encodeURIComponent(cwd.replace(/\/$/, "") + "/" + name)}`, { headers: authHeaders() });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || `read failed (${r.status})`);
-      setOpenFile({ name, content: j.content });
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }
 
   if (state === null) return <div className="empty-history"><LoaderCircle size={16} className="spin" /><p>Checking capability…</p></div>;
   if (state.unauthorized) {
@@ -401,29 +370,117 @@ function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) 
     );
   }
 
+  if (!cwd) return <div className="empty-history"><p>Select a project to browse its files.</p></div>;
+  // A different project gets fresh navigation without re-probing capability.
+  return <FileBrowser key={cwd} cwd={cwd} refreshKey={refreshKey} />;
+}
+
+function FileBrowser({ cwd, refreshKey }: { cwd: string; refreshKey: number }) {
+  const [segments, setSegments] = useState<string[]>([]);
   return (
     <div className="code-panel">
-      <div className="file-tabs">
-        {(entries || []).filter((e) => !e.dir).slice(0, 8).map((e) => (
-          <button key={e.name} className={openFile?.name === e.name ? "active" : ""} onClick={() => void open(e.name)}>
-            <FileCode2 size={12} />{e.name}
-          </button>
+      <nav className="file-breadcrumbs" aria-label="Project path">
+        {fileBreadcrumbs(cwd, segments).map(({ label, depth }) => (
+          <span key={depth} className="file-crumb">
+            {depth > 0 && <ChevronRight size={12} aria-hidden="true" />}
+            {depth === segments.length
+              ? <span aria-current="location">{label}</span>
+              : <button type="button" onClick={() => setSegments(segments.slice(0, depth))}>{label}</button>}
+          </span>
         ))}
-        {!entries?.some((e) => !e.dir) && <span className="file-state">no files at root</span>}
-      </div>
-      {error && <div className="empty-history"><p className="danger-text">{error}</p></div>}
-      {openFile ? (
-        <div className="code-editor">
-          <pre className="diff-content"><code>{openFile.content}</code></pre>
-        </div>
-      ) : (
-        <div className="empty-history">
-          <FolderClosed size={22} />
-          <p>Pick a file tab to read it here.</p>
-          <small>Directories: {(entries || []).filter((e) => e.dir).map((e) => e.name).join(", ") || "none"}</small>
-        </div>
-      )}
+      </nav>
+      {/* The listing and reader belong to this visit, not just this path. */}
+      <FileDirectory key={segments.join("/")} cwd={cwd} segments={segments} refreshKey={refreshKey}
+        onEnter={(name) => setSegments([...segments, name])} />
     </div>
+  );
+}
+
+type FileEntry = { name: string; dir: boolean };
+type FileResult<T> = { data: T; error?: never } | { error: string; data?: never };
+
+async function filesJson(url: string, signal: AbortSignal, failure: string) {
+  const response = await fetch(url, { headers: authHeaders(), signal });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(body?.error || `${failure} (${response.status})`);
+  return body;
+}
+
+function FileDirectory({ cwd, segments, refreshKey, onEnter }: {
+  cwd: string; segments: string[]; refreshKey: number; onEnter: (name: string) => void;
+}) {
+  const dir = projectFilePath(cwd, segments);
+  const [listing, setListing] = useState<{ refreshKey: number; result: FileResult<FileEntry[]> } | null>(null);
+  const [selection, setSelection] = useState<{ name: string; attempt: number } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const settle = (result: FileResult<FileEntry[]>) => {
+      if (!signal.aborted) setListing({ refreshKey, result });
+    };
+    void filesJson(`/api/files/list?dir=${encodeURIComponent(dir)}`, signal, "Could not list directory")
+      .then((body) => {
+        if (!Array.isArray(body?.entries)) throw new Error("Invalid directory listing");
+        settle({ data: body.entries });
+      })
+      .catch((e: Error) => settle({ error: e.message || "Could not list directory" }));
+    return () => controller.abort();
+  }, [dir, refreshKey]);
+
+  const result = listing?.refreshKey === refreshKey ? listing.result : null;
+  return (
+    <>
+      <div className={`file-list${selection ? " with-file" : ""}`} role="group" aria-label="Directory entries" aria-busy={!result}>
+        {!result ? <p className="file-message" role="status">Loading directory…</p>
+          : result.error !== undefined ? <p className="file-message danger-text" role="alert">{result.error}</p>
+          : result.data.length === 0 ? <p className="file-message" role="status">This folder is empty.</p>
+          : result.data.map(({ name, dir: isDir }) => (
+            <button type="button" key={name} className="diff-file-header"
+              aria-label={isDir ? `Open folder: ${name}` : undefined}
+              aria-current={selection?.name === name && !isDir ? "true" : undefined}
+              onClick={() => isDir ? onEnter(name) : setSelection((prev) => ({ name, attempt: (prev?.attempt ?? 0) + 1 }))}>
+              {isDir ? <FolderClosed size={14} aria-hidden="true" /> : <FileCode2 size={14} aria-hidden="true" />}
+              <span>{name}</span>
+              {isDir && <ChevronRight size={12} aria-hidden="true" />}
+            </button>
+          ))}
+      </div>
+      {selection ? (
+        <FileContents key={selection.attempt} path={projectFilePath(dir, [selection.name])}
+          relativePath={[...segments, selection.name].join("/")} />
+      ) : result?.data?.some((entry) => !entry.dir) ? (
+        <div className="empty-history"><p>Select a file to read it here.</p></div>
+      ) : null}
+    </>
+  );
+}
+
+function FileContents({ path, relativePath }: { path: string; relativePath: string }) {
+  const [result, setResult] = useState<FileResult<string> | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const settle = (next: FileResult<string>) => {
+      if (!signal.aborted) setResult(next);
+    };
+    void filesJson(`/api/files/${encodeURIComponent(path)}`, signal, "Could not read file")
+      .then((body) => {
+        if (typeof body?.content !== "string") throw new Error("Invalid file response");
+        settle({ data: body.content });
+      })
+      .catch((e: Error) => settle({ error: e.message || "Could not read file" }));
+    return () => controller.abort();
+  }, [path]);
+
+  return (
+    <>
+      <p className="file-path" title={relativePath}>{relativePath}</p>
+      {!result ? <p className="file-message" role="status">Loading file…</p>
+        : result.error !== undefined ? <p className="file-message danger-text" role="alert">{result.error}</p>
+        : result.data === "" ? <p className="file-message" role="status">This file is empty.</p>
+        : <div className="code-editor"><pre className="diff-content"><code>{result.data}</code></pre></div>}
+    </>
   );
 }
 
