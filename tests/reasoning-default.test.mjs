@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { defaultReasoningLevel } from "../server/reasoning-default.mjs";
+import { defaultReasoningLevel, isSolModel } from "../server/reasoning-default.mjs";
 
 describe("defaultReasoningLevel", () => {
   it("defaults gpt-6.2-sol to max when max is declared", () => {
@@ -25,5 +25,16 @@ describe("defaultReasoningLevel", () => {
     assert.equal(defaultReasoningLevel("gpt-6.2-sol", [], "high"), "high");
     assert.equal(defaultReasoningLevel("gpt-6.2-sol", null), null);
     assert.equal(defaultReasoningLevel("", undefined), null);
+  });
+});
+
+describe("isSolModel exact identity (Astra PR68 P2)", () => {
+  it("matches exact sol case-insensitively only", () => {
+    assert.equal(isSolModel("gpt-6.2-sol"), true);
+    assert.equal(isSolModel("GPT-6.2-SOL"), true);
+    for (const id of ["gpt-6.2-solar", "custom-gpt-6.2-sol", "gpt-6.2-sol-extra", "", null]) {
+      assert.equal(isSolModel(id), false, String(id));
+      assert.equal(defaultReasoningLevel(id, ["low", "high", "max"]), "high");
+    }
   });
 });

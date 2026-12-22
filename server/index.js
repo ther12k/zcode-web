@@ -18,7 +18,7 @@ import { ContentSearchIndex, renameSession } from "./sessions.js";
 import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
 import { ShellManager, shellCapability } from "./shell.js";
-import { defaultReasoningLevel } from "./reasoning-default.mjs";
+import { defaultReasoningLevel, isSolModel } from "./reasoning-default.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -1319,7 +1319,7 @@ async function handleApi(req, res, url) {
           levels: modelEntry?.reasoningLevels ?? [],
         });
       }
-    } else if (modelEntry?.defaultReasoningLevel === "max" && /gpt-6\.2-sol/i.test(modelEntry.model || "")) {
+    } else if (modelEntry?.defaultReasoningLevel === "max" && isSolModel(modelEntry.model)) {
       // Dot R1 P2: fill the Sol max default at the send endpoint so BOTH
       // launch paths carry it — AgentHost (no attachment) and the CLI
       // prompt path (attachments, ZCODE_MODEL=model$max). An explicit

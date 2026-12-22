@@ -1223,3 +1223,21 @@ test("round8: stored retry directory outside roots / blank / missing rejects, ca
   assert.equal(mgr.jobs.size, before, "no job created");
   assert.equal(mgr.failedForSession("sess_old_r8").length, 1, "card retained");
 });
+
+// Astra PR68 P2: AgentHost registry resolution preserves pre-PR fallback
+// (registry default, else FIRST level) for non-Sol; exact Sol -> max.
+test("agent host: absorbModelLevels fallback equivalence + exact sol max", () => {
+  const host = Object.create(AgentHost.prototype);
+  host.modelLevels = new Map();
+  const lv = (...values) => values.map((value) => ({ value }));
+  host.absorbModelLevels("s1", [
+    { ref: { providerId: "prov", modelId: "custom" }, reasoning: { levels: lv("low", "high") } },
+    { ref: { providerId: "prov", modelId: "custom2" }, reasoning: { levels: lv("low", "high"), defaultLevel: "high" } },
+    { ref: { providerId: "prov", modelId: "gpt-6.2-sol" }, reasoning: { levels: lv("low", "high", "max"), defaultLevel: "high" } },
+    { ref: { providerId: "prov", modelId: "gpt-6.2-solar" }, reasoning: { levels: lv("low", "high", "max") } },
+  ]);
+  assert.equal(host.levelFor("s1", "prov/custom"), "low", "non-sol no registry default keeps first level");
+  assert.equal(host.levelFor("s1", "prov/custom2"), "high", "registry default retained");
+  assert.equal(host.levelFor("s1", "prov/gpt-6.2-sol"), "max", "exact sol overridden to max");
+  assert.equal(host.levelFor("s1", "prov/gpt-6.2-solar"), "low", "substring collision unchanged");
+});

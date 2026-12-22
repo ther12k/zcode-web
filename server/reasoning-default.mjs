@@ -6,10 +6,13 @@
 // An explicit user/API choice always wins over this default; other
 // models keep the previous behavior (registry default, else
 // high/enabled, else the first declared level).
+export function isSolModel(modelId) {
+  return String(modelId ?? "").toLowerCase() === "gpt-6.2-sol";
+}
 export function defaultReasoningLevel(modelId, levels, registryDefault = null) {
   const values = Array.isArray(levels) ? levels.map(String).filter(Boolean) : [];
   if (!values.length) return registryDefault || null;
-  if (/gpt-6\.2-sol/i.test(String(modelId || "")) && values.includes("max")) return "max";
+  if (isSolModel(modelId) && values.includes("max")) return "max";
   if (registryDefault && values.includes(registryDefault)) return registryDefault;
   return values.find((l) => ["high", "enabled"].includes(l)) || values[0];
 }
