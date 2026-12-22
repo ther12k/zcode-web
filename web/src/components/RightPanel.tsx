@@ -47,7 +47,7 @@ function gitStatusLabel(code: string, long: boolean): string {
   return raw || "changed";
 }
 
-export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleExpanded, refreshKey = 0, runBusy = false, runStartedAt = null, sessionTitle, branch: branchProp, client, issues = [], selectedIssue = null, onAddToPrompt, todos, sessionId = null }: {
+export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleExpanded, refreshKey = 0, runBusy = false, runStartedAt = null, sessionTitle, branch: branchProp, client, issues = [], selectedIssue = null, onAddToPrompt, todos, sessionId = null, authToken = "" }: {
   cwd: string;
   onCollapse: () => void;
   goal?: Goal;
@@ -73,6 +73,8 @@ export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleEx
   onToggleExpanded?: () => void;
   /** open conversation — scopes the workflow artifacts tab (null = fresh chat) */
   sessionId?: string | null;
+  /** auth identity: logout/token rotation clears Files state (Dot PR71) */
+  authToken?: string;
 }) {
   const [tab, setTabState] = useState<Tab>(() => (localStorage.getItem("zcode-right-tab") as Tab) || "overview");
   const setTab = (t: Tab) => { setTabState(t); localStorage.setItem("zcode-right-tab", t); };
@@ -132,7 +134,7 @@ export function RightPanel({ cwd, onCollapse, goal, expanded = false, onToggleEx
       )}
       {tab === "preview" && previewCap?.enabled && <PreviewTab cwd={cwd} mobile={mobile} onMobile={setMobile} cap={previewCap} />}
       {tab === "workflow" && sessionId && <WorkflowArtifactsTab client={client} sessionId={sessionId} refreshKey={refreshKey} />}
-      {tab === "code" && <CodeTab cwd={cwd} refreshKey={refreshKey} />}
+      {tab === "code" && <CodeTab key={authToken} cwd={cwd} refreshKey={refreshKey} authToken={authToken} />}
       {tab === "changes" && <ChangesTab cwd={cwd} refreshKey={refreshKey} />}
       {tab === "issues" && showIssuesTab && (
         <IssuesTab client={client} refs={issues} selectedIssue={selectedIssue} onAddToPrompt={onAddToPrompt ?? (() => {})} />
@@ -329,7 +331,7 @@ function PreviewTab({ cwd, mobile, onMobile, cap }: { cwd: string; mobile: boole
 
 // ---------- Code ----------
 
-function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) {
+function CodeTab({ cwd, refreshKey = 0, authToken = "" }: { cwd: string; refreshKey?: number; authToken?: string }) {
   const [state, setState] = useState<{ enabled: boolean; unauthorized?: boolean } | null>(null);
 
   // capability discovery goes through the AUTHENTICATED path — under token
@@ -348,7 +350,7 @@ function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) 
       }
     })();
     return () => { alive = false; };
-  }, []);
+  }, []); // remounted per authToken via key: fresh probe, no prior state
 
   if (state === null) return <div className="empty-history"><LoaderCircle size={16} className="spin" /><p>Checking capability…</p></div>;
   if (state.unauthorized) {
@@ -372,7 +374,7 @@ function CodeTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) 
 
   if (!cwd) return <div className="empty-history"><p>Select a project to browse its files.</p></div>;
   // A different project gets fresh navigation without re-probing capability.
-  return <FileBrowser key={cwd} cwd={cwd} refreshKey={refreshKey} />;
+  return <FileBrowser key={`${cwd}\0${authToken}`} cwd={cwd} refreshKey={refreshKey} />;
 }
 
 function FileBrowser({ cwd, refreshKey }: { cwd: string; refreshKey: number }) {

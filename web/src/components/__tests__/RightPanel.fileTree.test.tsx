@@ -10,7 +10,7 @@ const folder = (name: string) => ({ name, dir: true });
 const entry = (name: string) => ({ name, dir: false });
 const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 const client = {} as ApiClient;
-const panel = (dir = cwd, refreshKey = 0) => <RightPanel cwd={dir} onCollapse={() => {}} client={client} refreshKey={refreshKey} />;
+const panel = (dir = cwd, refreshKey = 0, authToken = "tok-1") => <RightPanel cwd={dir} onCollapse={() => {}} client={client} refreshKey={refreshKey} authToken={authToken} />;
 
 function mockRequests() {
   const requests = new Map<string, { resolve: (value: Response) => void; signal: AbortSignal }[]>();
@@ -144,6 +144,21 @@ describe("Files tab", () => {
     expect(screen.queryByText("loaded payload")).toBeNull();
     await respond(list(`${cwd}/src`), { entries: [] }, 200, 3);
     expect(screen.getByText("This folder is empty.")).toBeTruthy();
+  });
+
+  it("auth change clears pending/loaded Files state and re-probes (Dot PR71 P2)", async () => {
+    const { requests, respond, rerender } = await start();
+    await respond(list(cwd), { entries: [entry("a.txt")] });
+    click("a.txt"); // pending read under old auth
+    localStorage.setItem("zcode-web-token", "tok-2");
+    rerender(panel(cwd, 0, "tok-2"));
+    expect(screen.queryByText("a.txt")).toBeNull();
+    await screen.findByText("Loading directory…"); // capability re-probed first
+    await respond(list(cwd), { entries: [] }, 200, requests.get(list(cwd))!.length - 1);
+    await respond(file(`${cwd}/a.txt`), { content: "old-auth payload" });
+    expect(screen.getByText("This folder is empty.")).toBeTruthy();
+    expect(screen.queryByText("old-auth payload")).toBeNull();
+    localStorage.removeItem("zcode-web-token");
   });
 
   it("shows current request errors without misreporting an empty folder or file", async () => {
