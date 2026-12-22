@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient, ProjectShellInfo } from "../../api/client";
 
@@ -237,5 +237,51 @@ describe("ProjectShellDrawer project fencing", () => {
     await act(async () => lists.get("/a")![2].resolve(listOk("/a", [])));
     expect(raw.createShell).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "New shell" })).toBeTruthy();
+  });
+
+  it("failed reconciliation removes confirmed-killed shell and surfaces error", async () => {
+    const { client, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")])));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => lists.get("/a")![2].reject(new Error("net down")));
+    expect(screen.queryByRole("tab", { name: /a1/ })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("net down");
+  });
+
+  it("failed auto-create does not erase explicit-close suppression", async () => {
+    const { client, raw, lists, creates, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto pending creates[0]
+    fireEvent.click(screen.getByRole("button", { name: "New shell" })); // manual creates[1]
+    await act(async () => creates[1].resolve({ shell: shell("m1", "/a") }));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => creates[0].reject(new Error("auto failed")));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [])));
+    expect(raw.createShell).toHaveBeenCalledTimes(2); // no recreation on reopen
+  });
+
+  it("stale restart success remounts selected terminal (fresh stream ticket)", async () => {
+    const { client, raw, lists, restarts } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    const ticketsBefore = raw.shellTicket.mock.calls.length;
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [shell("a1", "/a")])));
+    await act(async () => restarts[0].resolve({ shell: shell("a1", "/a") }));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [shell("a1", "/a")])));
+    expect(raw.shellTicket.mock.calls.length).toBeGreaterThan(ticketsBefore + 1);
   });
 });

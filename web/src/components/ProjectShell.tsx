@@ -222,6 +222,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // per-project auto-create attempts: A->B->A must not duplicate A's pending
   // auto-create, and an explicit last-tab close suppresses reopen auto-create
   const autoCreateAttempted = useRef<Set<string>>(new Set());
+  // explicit-close intent separate from auto attempts: a failed auto-create
+  // must not erase it; pending closes already suppress auto-recreate
+  const explicitCloseSuppressed = useRef<Set<string>>(new Set());
+  const pendingCloses = useRef<Map<string, number>>(new Map());
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -248,15 +252,21 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // A creation that completed after its generation ended still exists
   // server-side; if its project is shown again, refetch so it is
   // discoverable instead of silently dropped (no duplicate creation).
-  const reconcileStaleMutation = useCallback((forCwd: string) => {
-    if (!openRef.current || cwdRef.current !== forCwd) return;
+  const reconcileStaleMutation = useCallback((forCwd: string, applyKnown?: () => void) => {
+    if (!openRef.current || cwdRef.current !== forCwd) { applyKnown?.(); return; }
     const generation = loadGeneration.current;
     void refresh(forCwd, generation).then((r) => {
       if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current) && r.shells.length) {
         selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
           ? activeIdRef.current : r.shells[0].id);
       }
-    }).catch(() => {});
+    }).catch((e) => {
+      applyKnown?.(); // confirmed mutation must not stay silently stale
+      if (cwdRef.current === forCwd) {
+        setErrorCwd(forCwd);
+        setError(e instanceof Error ? e.message : "shell list refresh failed");
+      }
+    });
   }, [refresh]);
 
   useEffect(() => {
@@ -272,7 +282,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         if (r.shells.length) {
           selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
             ? activeIdRef.current : r.shells[0].id);
-        } else if (r.capability.available && !autoCreateAttempted.current.has(forCwd)) {
+        } else if (r.capability.available && !autoCreateAttempted.current.has(forCwd) && !explicitCloseSuppressed.current.has(forCwd) && !(pendingCloses.current.get(forCwd) ?? 0)) {
           // opening the drawer on a project with no shell starts one,
           // like the desktop terminal; killing the last tab does not loop
           autoCreateAttempted.current.add(forCwd);
@@ -330,12 +340,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     setConfirm(null);
     // suppress auto-recreate from close start: a reopen list returning []
     // while the kill response is delayed must not spawn a replacement
-    autoCreateAttempted.current.add(forCwd);
+    explicitCloseSuppressed.current.add(forCwd);
+    pendingCloses.current.set(forCwd, (pendingCloses.current.get(forCwd) ?? 0) + 1);
     try {
       await client.killShell(id);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-        reconcileStaleMutation(forCwd);
+        reconcileStaleMutation(forCwd, () => setSnapshot((cur) => (cur?.cwd === forCwd
+          ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) } : cur)));
         return;
       }
       setSnapshot((cur) => (cur?.cwd === forCwd
@@ -348,8 +360,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         selectShell(next[0]?.id ?? null);
       }
     } catch (e) {
-      autoCreateAttempted.current.delete(forCwd); // close failed: shell remains
+      if ((pendingCloses.current.get(forCwd) ?? 1) <= 1) explicitCloseSuppressed.current.delete(forCwd);
       onNotify(e instanceof Error ? e.message : "could not close shell", "error");
+    } finally {
+      pendingCloses.current.set(forCwd, Math.max(0, (pendingCloses.current.get(forCwd) ?? 1) - 1));
     }
   };
 
@@ -361,7 +375,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       const r = await client.restartShell(id);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-        reconcileStaleMutation(forCwd);
+        // stale restart: refetch metadata AND remount the affected terminal
+        // (fresh scrollback/stream) if it is still the selected one
+        if (cwdRef.current === forCwd && activeIdRef.current === id) setRestartNonce((n) => n + 1);
+        reconcileStaleMutation(forCwd, () => setSnapshot((cur) => (cur?.cwd === forCwd
+          ? { cwd: forCwd, shells: cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) } : cur)));
         return;
       }
       setSnapshot((cur) => (cur?.cwd === forCwd
