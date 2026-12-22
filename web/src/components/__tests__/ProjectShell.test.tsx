@@ -388,4 +388,48 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("tab", { name: /a1/ })).toBeTruthy();
   });
+
+  it("concurrent ordinary closes keep valid selection", async () => {
+    const { client, lists, kills } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a"), shell("a3", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    fireEvent.click(screen.getByRole("tab", { name: /a2/ }));
+    fireEvent.click(screen.getByLabelText("Close shell tab 2"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => kills[1].resolve({}));
+    expect(screen.getByRole("tab", { name: /a3/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByRole("tab", { name: /a1/ })).toBeNull();
+  });
+
+  it("delayed create cannot resurrect confirmed-killed shell", async () => {
+    const { client, lists, creates, kills } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto creates[0]
+    fireEvent.click(screen.getByRole("button", { name: "New shell" })); // manual creates[1] delayed
+    await act(async () => creates[0].resolve({ shell: shell("m1", "/a") }));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => creates[1].resolve({ shell: shell("m1", "/a") }));
+    expect(screen.queryByRole("tab", { name: /m1/ })).toBeNull();
+  });
+
+  it("older successful list cannot overwrite completed restart", async () => {
+    const { client, lists, restarts } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 111 }])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    view.rerender(drawer(client, "/a", false)); view.rerender(drawer(client, "/a", true));
+    // opening list lists[1] pending; restart completes stale -> reconcile lists[2]
+    await act(async () => restarts[0].resolve({ shell: { ...shell("a1", "/a"), pid: 222 } }));
+    await act(async () => lists.get("/a")![2].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 222 }])));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 111 }])));
+    // list[1] superseded by mutation seq -> refetch lists[3]
+    if (lists.get("/a")![3]) await act(async () => lists.get("/a")![3].resolve(listOk("/a", [{ ...shell("a1", "/a"), pid: 222 }])));
+    expect(screen.getByRole("tab", { name: /a1/ }).getAttribute("title")).toContain("pid 222");
+  });
 });

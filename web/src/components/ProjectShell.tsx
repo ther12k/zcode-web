@@ -232,6 +232,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const pendingRestartIds = useRef<Set<string>>(new Set());
   const listSeq = useRef(0);
   const listSuccessSeq = useRef(0);
+  const killedIds = useRef<Set<string>>(new Set());
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(open);
@@ -251,7 +252,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       const r = await client.shells(forCwd);
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return r;
       if (mutationSeq.current !== seqAtRequest) continue; // superseded snapshot: refetch
-      setSnapshot({ cwd: forCwd, shells: r.shells });
+      if (myListSeq < listSuccessSeq.current) return { ...r, __staleList: true } as typeof r; // older success cannot overwrite newer
+      setSnapshot({ cwd: forCwd, shells: r.shells.filter((sh) => !killedIds.current.has(sh.id)) });
       setCapability(r.capability);
       listSuccessSeq.current = Math.max(listSuccessSeq.current, myListSeq);
       setError(null); // authoritative success clears obsolete list failure
@@ -270,7 +272,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     if (!openRef.current || cwdRef.current !== forCwd) { applyKnown?.(); return; }
     const generation = loadGeneration.current;
     void refresh(forCwd, generation).then((r) => {
-      if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current) && r.shells.length) {
+      if (!(r as { __staleList?: boolean }).__staleList && shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current) && r.shells.length) {
         selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
           ? activeIdRef.current : r.shells[0].id);
       }
@@ -296,6 +298,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     void (async () => {
       try {
         const r = await refresh(forCwd, generation);
+        if ((r as { __staleList?: boolean }).__staleList) return;
         if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
         if (r.shells.length) {
           selectShell(activeIdRef.current && r.shells.some((sh) => sh.id === activeIdRef.current)
@@ -316,8 +319,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
             reconcileStaleMutation(forCwd);
             return;
           }
-          setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
-          selectShell(created.shell.id);
+          if (!killedIds.current.has(created.shell.id)) {
+            setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
+            selectShell(created.shell.id);
+          }
         }
       } catch (e) {
         if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)
@@ -345,8 +350,10 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         reconcileStaleMutation(forCwd);
         return;
       }
-      setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
-      selectShell(created.shell.id);
+      if (!killedIds.current.has(created.shell.id)) {
+        setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
+        selectShell(created.shell.id);
+      }
       setError(null);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not start shell", "error");
@@ -363,7 +370,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     pendingCloses.current.set(forCwd, (pendingCloses.current.get(forCwd) ?? 0) + 1);
     try {
       await client.killShell(id);
-      committedCloses.current.add(forCwd); // a later failed duplicate cannot undo this
+      committedCloses.current.add(forCwd); killedIds.current.add(id);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         // confirmed deletion applied immediately, independent of refetch fate
@@ -376,15 +383,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         reconcileStaleMutation(forCwd);
         return;
       }
-      setSnapshot((cur) => (cur?.cwd === forCwd
-        ? { cwd: forCwd, shells: cur.shells.filter((sh) => sh.id !== id) }
-        : cur));
-      // only fall back when the closed shell is STILL selected; a newer
-      // selection made while the kill was in flight wins
-      if (activeIdRef.current === id) {
-        const next = visibleShells.filter((sh) => sh.id !== id);
-        selectShell(next[0]?.id ?? null);
-      }
+      setSnapshot((cur) => {
+        if (cur?.cwd !== forCwd) return cur;
+        const shells = cur.shells.filter((sh) => sh.id !== id);
+        if (activeIdRef.current === id) selectShell(shells[0]?.id ?? null);
+        return { cwd: forCwd, shells };
+      });
     } catch (e) {
       if ((pendingCloses.current.get(forCwd) ?? 1) <= 1 && !committedCloses.current.has(forCwd)) explicitCloseSuppressed.current.delete(forCwd);
       onNotify(e instanceof Error ? e.message : "could not close shell", "error");
@@ -403,6 +407,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     shellMutationSeq.current.set(id, mySeq);
     try {
       const r = await client.restartShell(id);
+      mutationSeq.current++; // pre-completion list snapshots are stale
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
         // stale restart: refetch metadata AND remount the affected terminal
         // (fresh scrollback/stream) if it is still the selected one
