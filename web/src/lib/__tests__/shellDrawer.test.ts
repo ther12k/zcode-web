@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   clampShellHeight,
+  mergeCreatedShell,
   shellHeightFromDrag,
   shouldApplyShellResult,
   storedShellHeight,
@@ -27,6 +28,19 @@ describe("shell drawer height", () => {
     expect(storedShellHeight(null, 800)).toBe(300);
     expect(storedShellHeight("junk", 800)).toBe(300);
     expect(storedShellHeight("0", 800)).toBe(300);
+    // default also clamped on short viewports
+    expect(storedShellHeight(null, 320)).toBe(240);
+    expect(storedShellHeight("junk", 320)).toBe(240);
+  });
+});
+
+describe("mergeCreatedShell", () => {
+  it("keeps concurrent creations, dedupes, never mixes projects", () => {
+    const a1 = { id: "a1" }, a2 = { id: "a2" };
+    expect(mergeCreatedShell([a1], "/a", "/a", a2)).toEqual([a1, a2]);
+    expect(mergeCreatedShell([a1, a2], "/a", "/a", a2)).toEqual([a1, a2]);
+    expect(mergeCreatedShell([{ id: "b1" }], "/b", "/a", a2)).toEqual([a2]);
+    expect(mergeCreatedShell([], null, "/a", a2)).toEqual([a2]);
   });
 });
 

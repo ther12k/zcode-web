@@ -21,9 +21,25 @@ export function shellHeightFromDrag(startY: number, startHeight: number, clientY
 /** Stored height, clamped to the current viewport; default when absent/bad. */
 export function storedShellHeight(raw: string | null, viewportHeight: number): number {
   const parsed = Number(raw);
-  return raw && Number.isFinite(parsed) && parsed > 0
-    ? clampShellHeight(parsed, viewportHeight)
-    : SHELL_HEIGHT_DEFAULT;
+  return clampShellHeight(
+    raw && Number.isFinite(parsed) && parsed > 0 ? parsed : SHELL_HEIGHT_DEFAULT,
+    viewportHeight,
+  );
+}
+
+/**
+ * Reconcile a created shell into the owned list without discarding shells
+ * created concurrently (auto-create vs manual) or duplicating an id. When
+ * the retained list belongs to another project it is replaced, never mixed.
+ */
+export function mergeCreatedShell<T extends { id: string }>(
+  current: T[],
+  currentCwd: string | null,
+  forCwd: string,
+  created: T,
+): T[] {
+  if (currentCwd !== forCwd) return [created];
+  return current.some((s) => s.id === created.id) ? current : [...current, created];
 }
 
 /**

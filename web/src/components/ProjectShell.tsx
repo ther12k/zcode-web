@@ -17,6 +17,8 @@ import "@xterm/xterm/css/xterm.css";
 import { IconButton } from "../ui";
 import {
   SHELL_HEIGHT_STORAGE_KEY,
+  clampShellHeight,
+  mergeCreatedShell,
   shellHeightFromDrag,
   shouldApplyShellResult,
   storedShellHeight,
@@ -209,22 +211,27 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [capability, setCapability] = useState<ShellCapability | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // error ownership is scoped independently: a failed load for project B
+  // must never relabel project A's retained shells as B's
+  const [errorCwd, setErrorCwd] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ kind: "close" | "restart"; id: string } | null>(null);
   const [restartNonce, setRestartNonce] = useState(0);
   const [height, setHeight] = useState<number>(() => {
-    try { return storedShellHeight(localStorage.getItem(SHELL_HEIGHT_STORAGE_KEY), window.innerHeight); } catch { return 300; }
+    try { return storedShellHeight(localStorage.getItem(SHELL_HEIGHT_STORAGE_KEY), window.innerHeight); } catch { return clampShellHeight(300, window.innerHeight); }
   });
   const termRef = useRef<Terminal | null>(null);
   const autoCreatedFor = useRef<string | null>(null);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const loadGeneration = useRef(0);
+  const shellsCwdRef = useRef<string | null>(null);
+  const ownShells = (forCwd: string) => { shellsCwdRef.current = forCwd; setShellsCwd(forCwd); };
 
   const refresh = useCallback(async (forCwd: string, generation: number) => {
     const r = await client.shells(forCwd);
     if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
       setShells(r.shells);
-      setShellsCwd(forCwd);
+      ownShells(forCwd);
       setCapability(r.capability);
     }
     return r;
@@ -248,17 +255,18 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           autoCreatedFor.current = forCwd;
           const created = await client.createShell(forCwd);
           if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
-          setShells([created.shell]);
-          setShellsCwd(forCwd);
+          setShells((cur) => mergeCreatedShell(cur, shellsCwdRef.current, forCwd, created.shell));
+          ownShells(forCwd);
           setActiveId(created.shell.id);
         }
       } catch (e) {
         if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-          setShellsCwd(forCwd);
+          setErrorCwd(forCwd);
           setError(e instanceof Error ? e.message : "shell unavailable");
         }
       }
     })();
+    return () => { loadGeneration.current++; };
   }, [open, cwd, client, refresh]);
 
   if (!open) return null;
@@ -268,11 +276,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
 
   const newShell = async () => {
     const forCwd = cwd;
+    const generation = loadGeneration.current;
     try {
       const created = await client.createShell(forCwd);
-      if (cwdRef.current !== forCwd) return; // created server-side; shown on return
-      setShells((cur) => (shellsCwd === forCwd ? [...cur, created.shell] : [created.shell]));
-      setShellsCwd(forCwd);
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
+      setShells((cur) => mergeCreatedShell(cur, shellsCwdRef.current, forCwd, created.shell));
+      ownShells(forCwd);
       setActiveId(created.shell.id);
       setError(null);
     } catch (e) {
@@ -282,10 +291,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
 
   const closeShell = async (id: string) => {
     const forCwd = cwd;
+    const generation = loadGeneration.current;
     setConfirm(null);
     try {
       await client.killShell(id);
-      if (cwdRef.current !== forCwd) return;
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
       setShells((cur) => {
         const next = cur.filter((s) => s.id !== id);
         if (activeId === id) setActiveId(next[0]?.id ?? null);
@@ -298,10 +308,11 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
 
   const restartShell = async (id: string) => {
     const forCwd = cwd;
+    const generation = loadGeneration.current;
     setConfirm(null);
     try {
       const r = await client.restartShell(id);
-      if (cwdRef.current !== forCwd) return;
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
       setShells((cur) => cur.map((s) => (s.id === id ? r.shell : s)));
       setActiveId(id);
       setRestartNonce((n) => n + 1); // remount terminal: fresh scrollback
@@ -397,13 +408,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         </div>
       )}
 
-      {currentProject && error && <p className="project-shell-error" role="alert">{error}</p>}
+      {errorCwd === cwd && error && <p className="project-shell-error" role="alert">{error}</p>}
       {capability && !capability.available && (
         <p className="project-shell-error" role="alert">
           Project shell unavailable on this server (needs python3 with the pty module). Agent terminal evidence still works.
         </p>
       )}
-      {currentProject && !active && !error && capability?.available && (
+      {currentProject && !active && !(errorCwd === cwd && error) && capability?.available && (
         <div className="project-shell-empty">
           <p>No shell in this project yet. It runs as you, in <code>{cwd}</code> — separate from agent commands.</p>
           <button className="small-button" onClick={() => void newShell()}>New shell</button>
