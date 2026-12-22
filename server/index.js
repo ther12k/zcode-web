@@ -18,6 +18,7 @@ import { ContentSearchIndex, renameSession } from "./sessions.js";
 import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
 import { ShellManager, shellCapability } from "./shell.js";
+import { defaultReasoningLevel, isSolModel } from "./reasoning-default.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -459,7 +460,7 @@ function listModels({ withKeys = false } = {}) {
           out.push({
             ref, provider: pid, providerName: rule.providerName || (pid === "account:zai-individual-coding-plan" ? "Z.ai Coding Plan" : pid),
             model: modelId, displayName: modelId, isDefault: ref === main,
-            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+            ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: defaultReasoningLevel(modelId, levels) } : {}),
             ...(withKeys ? { apiKey: c.access?.apiKey || null, baseURL: c.api?.baseUrl || null } : {}),
           });
         }
@@ -488,7 +489,7 @@ function listModels({ withKeys = false } = {}) {
           model: modelId,
           displayName,
           isDefault: ref === main,
-          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: levels.find((l) => ["high", "enabled"].includes(l)) || levels[0] } : {}),
+          ...(levels ? { reasoningLevels: levels, defaultReasoningLevel: defaultReasoningLevel(modelId, levels) } : {}),
           ...(withKeys
             ? { apiKey: p.options?.apiKey || null, baseURL: p.options?.baseURL || null }
             : {}),
@@ -1318,6 +1319,15 @@ async function handleApi(req, res, url) {
           levels: modelEntry?.reasoningLevels ?? [],
         });
       }
+    } else if (modelEntry?.defaultReasoningLevel === "max" && isSolModel(modelEntry.model)) {
+      // Dot R1 P2: fill the Sol max default at the send endpoint so BOTH
+      // launch paths carry it — AgentHost (no attachment) and the CLI
+      // prompt path (attachments, ZCODE_MODEL=model$max). An explicit
+      // choice above always wins; other models keep the omitted behavior.
+      // Dot R2 P2: this check must precede the single-level clear below —
+      // a max-only Sol variant list (["max"]) otherwise cleared the level
+      // and the attachment path launched ZCODE_MODEL without $max.
+      reasoningLevel = "max";
     } else if (modelEntry?.reasoningLevels?.length === 1) {
       // single-level models resolve without an explicit choice
       reasoningLevel = "";

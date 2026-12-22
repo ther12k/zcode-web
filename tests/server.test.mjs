@@ -228,6 +228,7 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
             "deep-think-1": {},
             "exact-override": {},
             "custom-levels": { reasoning: { enabled: true, variants: ["alpha", "beta"] } },
+            "gpt-6.2-sol": { reasoning: { enabled: true, variants: ["low", "medium", "high", "max"] } },
           },
         },
       },
@@ -240,6 +241,8 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     assert.deepEqual(by["exact-override"].reasoningLevels, ["only"], "exact provider/model rule wins over patterns");
     assert.deepEqual(by["custom-levels"].reasoningLevels, ["alpha", "beta"], "personal variants override builtin");
     assert.equal(by["custom-levels"].defaultReasoningLevel, "alpha");
+    assert.equal(by["gpt-6.2-sol"].defaultReasoningLevel, "max", "sol defaults to max (Rizky 2026-12-21)");
+    assert.equal(by["deep-think-1"].defaultReasoningLevel, "high", "other models keep high default");
     // registry semantics: model ids match case-INSENSITIVELY
     writeFileSync(join(home, "cli", "config.json"), JSON.stringify({
       provider: { prov: { name: "Prov", kind: "openai-compatible", options: { apiKey: "k", baseURL: "https://example.invalid/v1" }, models: { "plain-1": {}, "Deep-Think-UP": {} } } },
@@ -267,6 +270,57 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
       body: JSON.stringify({ text: "hello reasoning", cwd: ws, mode: "plan", model: "prov/plain-1", reasoningLevel: "enabled" }),
     });
     assert.equal(ok.status, 202);
+  });
+
+  // Dot R1 P2 (PR68): omitted reasoningLevel for gpt-6.2-sol must be
+  // filled with "max" at the send endpoint so both launch paths carry it
+  // (AgentHost no-attachment + CLI prompt with attachment); an explicit
+  // "high" always wins. Dot R2 P2: a max-only variant list must not be
+  // cleared by the single-level rule. Dot R2 P3: assert the fake prompt
+  // invocation model itself (ZCODE_MODEL=model$level), not only the job
+  // record; the agent-engine modelSelection is asserted in
+  // agent-bridge.test.mjs.
+  it("fills sol max default on send when omitted, invocation carries $max, explicit high wins", async () => {
+    const writeSolConfig = (variants) => {
+      mkdirSync(join(home, "cli"), { recursive: true });
+      writeFileSync(join(home, "cli", "config.json"), JSON.stringify({
+        provider: {
+          prov: {
+            name: "Prov", kind: "openai-compatible",
+            options: { apiKey: "k", baseURL: "https://example.invalid/v1" },
+            models: { "gpt-6.2-sol": { reasoning: { enabled: true, variants } } },
+          },
+        },
+      }));
+    };
+    writeSolConfig(["low", "medium", "high", "max"]);
+    const sendProbe = async (extra) => {
+      const r = await fetch(`${BASE}/api/chat`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ text: "sol default probe", cwd: ws, mode: "plan", model: "prov/gpt-6.2-sol", ...extra }),
+      });
+      assert.equal(r.status, 202);
+      const { jobId } = await r.json();
+      const { events } = await collectSse(jobId, { ms: 10_000 });
+      const invocationModel = events
+        .map((e) => e.line?.payload?.invocationModel)
+        .find((v) => v !== undefined);
+      const j = await (await fetch(`${BASE}/api/jobs/${jobId}`, { headers: auth })).json();
+      return { level: j.reasoningLevel, invocationModel };
+    };
+    assert.deepEqual(await sendProbe({}), { level: "max", invocationModel: "prov/gpt-6.2-sol$max" }, "omitted, no attachment");
+    const up = await fetch(`${BASE}/api/upload`, {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ name: "sol.txt", data: Buffer.from("sol").toString("base64") }),
+    });
+    const { path } = await up.json();
+    assert.deepEqual(await sendProbe({ attachments: [path] }), { level: "max", invocationModel: "prov/gpt-6.2-sol$max" }, "omitted, with attachment (CLI prompt path)");
+    assert.deepEqual(await sendProbe({ reasoningLevel: "high" }), { level: "high", invocationModel: "prov/gpt-6.2-sol$high" }, "explicit high wins over the default");
+    // Dot R2 P2: max-only Sol — single-level clear must not drop $max
+    writeSolConfig(["max"]);
+    assert.deepEqual(await sendProbe({ attachments: [path] }), { level: "max", invocationModel: "prov/gpt-6.2-sol$max" }, "omitted, max-only variants, with attachment");
+    assert.deepEqual(await sendProbe({}), { level: "max", invocationModel: "prov/gpt-6.2-sol$max" }, "omitted, max-only variants, no attachment");
   });
 
   // Dot round1 P2: an unsupported mode is rejected, never silently coerced

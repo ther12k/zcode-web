@@ -248,6 +248,31 @@ test("agent engine: resume path uses session/resume and model selection rides on
   }
 });
 
+// Dot PR68 R2 P3: the agent-engine wire shape for Sol — the endpoint-filled
+// "max" default and an explicit "high" must both ride on modelSelection
+// options, asserted from the fake agent-server frames (not the job record).
+test("agent engine: sol modelSelection carries max default and explicit high", async () => {
+  writeFileSync(scenarioFile, "plain");
+  const logFile = join(home, "sol-selection.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job } = mgr.start({ text: "sol max", sessionId: null, cwd: ROOT, mode: "build", model: "prov/gpt-6.2-sol", reasoningLevel: "max" });
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 15_000, "sol max done");
+    assert.equal(done.status, "succeeded");
+    const { job: job2 } = mgr.start({ text: "sol high", sessionId: job.sessionId, cwd: ROOT, mode: "build", model: "prov/gpt-6.2-sol", reasoningLevel: "high" });
+    await waitFor(() => job2.lines.find((l) => l.kind === "done"), 15_000, "sol high done");
+    const frames = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const sends = frames.filter((f) => f.method === "session/send");
+    assert.equal(sends.length, 2);
+    assert.deepEqual(sends[0].params.modelSelection, { providerId: "prov", modelId: "gpt-6.2-sol", options: { reasoningLevel: "max" } });
+    assert.deepEqual(sends[1].params.modelSelection, { providerId: "prov", modelId: "gpt-6.2-sol", options: { reasoningLevel: "high" } }, "explicit high wins on the agent wire");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
 test("agent engine: compact goes through strict resume + session/compact, busy sessions 409", async () => {
   writeFileSync(scenarioFile, "plain");
   const mgr = newManager();
@@ -1197,4 +1222,22 @@ test("round8: stored retry directory outside roots / blank / missing rejects, ca
   assert.equal(kept.retryJobId, null, "no job started pre-dispatch");
   assert.equal(mgr.jobs.size, before, "no job created");
   assert.equal(mgr.failedForSession("sess_old_r8").length, 1, "card retained");
+});
+
+// Astra PR68 P2: AgentHost registry resolution preserves pre-PR fallback
+// (registry default, else FIRST level) for non-Sol; exact Sol -> max.
+test("agent host: absorbModelLevels fallback equivalence + exact sol max", () => {
+  const host = Object.create(AgentHost.prototype);
+  host.modelLevels = new Map();
+  const lv = (...values) => values.map((value) => ({ value }));
+  host.absorbModelLevels("s1", [
+    { ref: { providerId: "prov", modelId: "custom" }, reasoning: { levels: lv("low", "high") } },
+    { ref: { providerId: "prov", modelId: "custom2" }, reasoning: { levels: lv("low", "high"), defaultLevel: "high" } },
+    { ref: { providerId: "prov", modelId: "gpt-6.2-sol" }, reasoning: { levels: lv("low", "high", "max"), defaultLevel: "high" } },
+    { ref: { providerId: "prov", modelId: "gpt-6.2-solar" }, reasoning: { levels: lv("low", "high", "max") } },
+  ]);
+  assert.equal(host.levelFor("s1", "prov/custom"), "low", "non-sol no registry default keeps first level");
+  assert.equal(host.levelFor("s1", "prov/custom2"), "high", "registry default retained");
+  assert.equal(host.levelFor("s1", "prov/gpt-6.2-sol"), "max", "exact sol overridden to max");
+  assert.equal(host.levelFor("s1", "prov/gpt-6.2-solar"), "low", "substring collision unchanged");
 });

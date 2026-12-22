@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ProtocolClient } from "./protocol-client.mjs";
+import { isSolModel } from "./reasoning-default.mjs";
 import { getPermissionRequestPreview } from "./permission-preview.mjs";
 
 const KIND_TO_API_TYPE = {
@@ -273,7 +274,14 @@ export class AgentHost {
     }
     for (const m of available) {
       const ref = m?.ref ? `${m.ref.providerId}/${m.ref.modelId}` : null;
-      const level = m?.reasoning?.defaultLevel ?? m?.reasoning?.levels?.[0]?.value;
+      // Astra PR68 P2: preserve pre-PR AgentHost fallback exactly
+      // (registry default, else first declared level); only exact Sol
+      // with a declared max level is overridden.
+      const level =
+        isSolModel(m?.ref?.modelId) &&
+        (m?.reasoning?.levels || []).some((l) => l?.value === "max")
+          ? "max"
+          : m?.reasoning?.defaultLevel ?? m?.reasoning?.levels?.[0]?.value;
       if (ref && level) levels.set(ref, level);
     }
   }
