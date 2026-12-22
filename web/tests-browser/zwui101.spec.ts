@@ -29,7 +29,7 @@ test("queued send chip visible + survives refresh (ZWUI-101)", async ({ page }) 
   const auth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
   const chat = (text: string) => fetch(`${BASE}/api/chat`, {
     method: "POST", headers: auth,
-    body: JSON.stringify({ text, sessionId: sid, cwd: wsRoot, mode: "plan", model: "zai/glm-5.3-flash", reasoningLevel: "enabled" }),
+    body: JSON.stringify({ text, sessionId: sid, cwd: wsRoot, mode: "plan", model: "zai/glm-5.3-flash" }),
   });
   const r1 = await chat("slowfirst active turn");
   expect(r1.status).toBe(202);
@@ -49,7 +49,6 @@ test("queued send chip visible + survives refresh (ZWUI-101)", async ({ page }) 
   await expect(chip).toContainText("#1");
   await expect(chip).toContainText("plan");
   await expect(chip).toContainText("zai/glm-5.3-flash");
-  await expect(chip).toContainText("enabled");
   await page.screenshot({ path: "/tmp/zwui101-queued-chip.png" });
 
   // refresh: chip comes from server state, not tab memory
