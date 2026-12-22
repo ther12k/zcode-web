@@ -185,6 +185,15 @@ export async function handleGitStatusForbidden(fetchFn: typeof fetch, token: str
   invalidateGitCapability(token);
   return gitEnabled(fetchFn, token);
 }
+/** Branch/remote bound to the {cwd, token} scope that produced them
+ *  (Dot PR70 R2 P2): a scope switch can never surface the previous
+ *  repo's branch or bare-issue binding, however loads interleave. */
+export type GitRemote = { host: string; owner: string; repo: string };
+export type ScopedGitBranch = { cwd: string; token: string; branch: string | null; remote: GitRemote | null };
+export function scopedGitBranch(state: ScopedGitBranch | null, cwd: string, token: string): { branch: string | null; remote: GitRemote | null } {
+  if (!state || state.cwd !== cwd || state.token !== token) return { branch: null, remote: null };
+  return { branch: state.branch, remote: state.remote };
+}
 /** Test-only: drop cached capability answers. */
 export function resetGitCapabilityCache(): void {
   gitCapabilityCache.clear();

@@ -319,3 +319,14 @@ describe("git capability rollout (Dot PR70 P2)", () => {
     expect(f).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("scopedGitBranch (Dot PR70 R2 P2)", () => {
+  it("A -> B scope switch never surfaces A's branch/remote", async () => {
+    const { scopedGitBranch } = await import("../parity");
+    const a = { cwd: "/a", token: "tok", branch: "main", remote: { host: "github.com", owner: "o", repo: "a" } };
+    expect(scopedGitBranch(a, "/a", "tok")).toEqual({ branch: "main", remote: a.remote });
+    expect(scopedGitBranch(a, "/b", "tok")).toEqual({ branch: null, remote: null });
+    expect(scopedGitBranch(a, "/a", "other")).toEqual({ branch: null, remote: null });
+    expect(scopedGitBranch(null, "/b", "tok")).toEqual({ branch: null, remote: null });
+  });
+});
