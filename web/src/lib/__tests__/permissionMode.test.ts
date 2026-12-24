@@ -94,4 +94,18 @@ describe("permission picker", () => {
     // but a load issued before the confirm (stale stored yolo) is blocked
     expect(permissionSyncAllowed(1, 1, 0, 1)).toBe(false);
   });
+
+  it("delayed success during load retries fresh read instead of discarding Ask", () => {
+    // load issued (change1/confirm0) reading fresh external Ask; delayed
+    // Full-access success confirms during flight (confirm1): retry, then
+    // the fresh read syncs Ask over the confirmed Full choice
+    expect(permissionSyncDecision(1, 1, 0, 1, 0)).toBe("retry");
+    expect(permissionSyncDecision(1, 1, 1, 1, 1)).toBe("sync");
+    let choices = confirmPermissionChoice(choosePermission({}, "sess_a", "yolo"), "sess_a", "yolo");
+    choices = syncPermissionChoice(choices, "sess_a", "build");
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: false });
+    // user selection during flight aborts; retries are bounded
+    expect(permissionSyncDecision(1, 2, 0, 1, 0)).toBe("abort");
+    expect(permissionSyncDecision(1, 1, 0, 4, 3)).toBe("abort");
+  });
 });

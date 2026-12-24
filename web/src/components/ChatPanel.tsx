@@ -20,7 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
-import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncAllowed, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncDecision, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -406,15 +406,37 @@ export function ChatPanel({
     setHistoryLoading(true);
     const modeChangeAtLoad = modeChange.current;
     const modeConfirmAtLoad = modeConfirmSeq.current;
+    // If a send-success confirmation lands while this load is in flight, its
+    // stored mode may predate the confirmation (stale) OR postdate an
+    // external switch that happened after the turn finished server-side
+    // (fresh Ask) — indistinguishable, so discard and re-read. The fresh
+    // read captures post-confirmation truth; a newer explicit user
+    // selection (modeChange) still aborts sync entirely.
+    const syncPermission = (d: Awaited<ReturnType<typeof client.session>>, changeAtLoad: number, confirmAtLoad: number, attempt: number) => {
+      if (!alive || activeSessionRef.current !== sessionId) return;
+      const decision = permissionSyncDecision(changeAtLoad, modeChange.current, confirmAtLoad, modeConfirmSeq.current, attempt);
+      if (decision === "sync") {
+        const storedMode = sessionPermissionMode(d.session, modesRef.current);
+        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
+        return;
+      }
+      if (decision === "abort") return;
+      const retryChange = modeChange.current;
+      const retryConfirm = modeConfirmSeq.current;
+      void client.session(sessionId, 1, 0)
+        .then((fresh) => {
+          if (fresh.session?.id && fresh.session.id !== sessionId) return;
+          syncPermission(fresh, retryChange, retryConfirm, attempt + 1);
+        })
+        .catch(() => { /* keep current picker; next load resyncs */ });
+    };
     void client.session(sessionId, HISTORY_PAGE, 0)
       .then((d) => {
         if (!alive || activeSessionRef.current !== sessionId || (d.session?.id && d.session.id !== sessionId)) return;
         applySessionPage(d);
         // Only the full load syncs permissions. Polls must not overwrite a
         // composer choice for the next send, even on the same session.
-        if (!permissionSyncAllowed(modeChangeAtLoad, modeChange.current, modeConfirmAtLoad, modeConfirmSeq.current)) return;
-        const storedMode = sessionPermissionMode(d.session, modesRef.current);
-        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
+        syncPermission(d, modeChangeAtLoad, modeConfirmAtLoad, 0);
       })
       .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });

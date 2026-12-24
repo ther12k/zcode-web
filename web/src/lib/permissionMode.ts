@@ -79,3 +79,19 @@ export function permissionSyncAllowed(
 ): boolean {
   return changeAtLoad === currentChange && confirmAtLoad === currentConfirm;
 }
+
+// What a session load whose counters moved in flight should do: sync when
+// nothing moved; abort when the user selected a mode meanwhile (their dirty
+// choice wins); retry with a fresh read when only a send confirmation
+// landed — the in-flight stored mode may be stale (pre-switch) or fresh
+// (external switch after the turn ended), and discarding it without a
+// re-read could leave Full access selected over a fresh Ask record.
+export function permissionSyncDecision(
+  changeAtLoad: number, currentChange: number,
+  confirmAtLoad: number, currentConfirm: number,
+  attempt: number,
+): "sync" | "retry" | "abort" {
+  if (permissionSyncAllowed(changeAtLoad, currentChange, confirmAtLoad, currentConfirm)) return "sync";
+  if (changeAtLoad !== currentChange || attempt >= 3) return "abort";
+  return "retry";
+}
