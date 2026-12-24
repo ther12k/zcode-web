@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { choosePermission, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
 
 const session = { id: "sess_test", title: "test", directory: "/w", createdAt: 1, updatedAt: 2 };
 const lastModel = { providerId: "fake", modelId: "test", mode: "edit" };
@@ -50,5 +50,17 @@ describe("permission picker", () => {
     // dirty target choice wins over a promoted draft choice
     const both = { "new:5": { mode: "yolo", dirty: true }, sess_d: { mode: "edit", dirty: true } };
     expect(promotePermissionChoice(both, "new:5", "sess_d")).toEqual(both);
+  });
+
+  it("confirmed send clears dirty so a later external switch wins on reload", () => {
+    let choices = choosePermission({}, "sess_a", "yolo");
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo");
+    expect(choices.sess_a).toEqual({ mode: "yolo", dirty: false });
+    // external client switched to Ask; reload sync now applies build
+    expect(syncPermissionChoice(choices, "sess_a", "build").sess_a)
+      .toEqual({ mode: "build", dirty: false });
+    // a newer local selection of a different mode is not confirmed away
+    const newer = choosePermission(choices, "sess_a", "edit");
+    expect(confirmPermissionChoice(newer, "sess_a", "yolo")).toEqual(newer);
   });
 });

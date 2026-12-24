@@ -56,3 +56,13 @@ export function syncPermissionChoice(choices: PermissionChoices, sessionId: stri
   }
   return { ...choices, [sessionId]: { mode: storedMode, dirty: false } };
 }
+
+// A successful send in the chosen mode proves the session record now
+// carries it, so the choice stops being dirty: a later external switch
+// (another client) followed by a reload must win over our stale pick.
+// A newer local selection of a different mode stays dirty.
+export function confirmPermissionChoice(choices: PermissionChoices, key: string, mode: string): PermissionChoices {
+  const current = choices[key];
+  if (!current?.dirty || current.mode !== mode) return choices;
+  return { ...choices, [key]: { mode, dirty: false } };
+}

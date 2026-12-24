@@ -20,7 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
-import { choosePermission, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -598,6 +598,13 @@ export function ChatPanel({
   // after the first envelope, so the creation-time refresh can miss it
   useEffect(() => {
     if (run.sessionId && isTerminal(run.phase)) onSessionCreated?.(run.sessionId);
+    // a successful send persisted the submitted mode in the session record:
+    // confirm the dirty choice so a later external switch + reload wins
+    if (run.phase === "succeeded" && run.sessionId) {
+      const submitted = runs.lastSubmission(`${cwd}::${run.sessionId}`) ?? runs.lastSubmission(`${cwd}::${runKey}`);
+      if (submitted) setModeChoices((choices) => confirmPermissionChoice(
+        promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run.phase]);
   // stick to the newest message while streaming, like the desktop — unless
