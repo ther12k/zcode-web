@@ -323,14 +323,23 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     assert.deepEqual(await sendProbe({}), { level: "max", invocationModel: "prov/gpt-6.2-sol$max" }, "omitted, max-only variants, no attachment");
   });
 
-  // Dot round1 P2: an unsupported mode is rejected, never silently coerced
-  // to Build; an omitted mode falls back to the safe plan mode.
-  it("rejects unsupported mode and defaults omitted mode to plan, never build", async () => {
-    const bad = await chat({ text: "hi", mode: "bogus-mode" });
-    assert.equal(bad.status, 400);
-    const err = await bad.json();
-    assert.equal(err.code, "BAD_MODE");
-    assert.ok(Array.isArray(err.modes) && err.modes.includes("plan"));
+});
+
+describe("permission mode API", () => {
+  it("rejects conflicting or unsupported modes and defaults omission to plan", async () => {
+    for (const fields of [
+      { mode: "bogus-mode" },
+      { mode: "build", permissionMode: "full-access" },
+      { mode: undefined, permissionMode: "bogus-mode" },
+      { mode: undefined, permissionMode: null },
+    ]) {
+      const bad = await chat({ text: "hi", ...fields });
+      assert.equal(bad.status, 400);
+      const err = await bad.json();
+      assert.equal(err.code, "BAD_MODE");
+      assert.ok(err.modes.includes("plan"));
+      assert.ok(err.permissionModes.includes("full-access"));
+    }
 
     const absent = await fetch(`${BASE}/api/chat`, {
       method: "POST",
@@ -340,6 +349,7 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
     assert.equal(absent.status, 202);
     const body = await absent.json();
     assert.equal(body.mode, "plan", "omitted mode must start in plan, not build");
+    assert.equal(body.permissionMode, "plan");
     // drain this job so later suites are not starved by maxJobs=3
     const deadline = Date.now() + 10_000;
     for (;;) {
@@ -347,6 +357,89 @@ describe("reasoning levels (derived from builtin rules + legacy variants)", () =
       if (["succeeded", "failed", "cancelled", "timeout"].includes(j.status)) break;
       if (Date.now() > deadline) throw new Error("mode-default job did not settle");
       await new Promise((r) => setTimeout(r, 100));
+    }
+  });
+
+  it("accepts Full access and replays equivalent aliases using canonical identity", async () => {
+    const payload = { text: "permission probe", mode: undefined };
+    const headers = { "x-request-id": "perm-alias-replay" };
+    const r = await chat({ ...payload, permissionMode: "full-access" }, headers);
+    assert.equal(r.status, 202);
+    const accepted = await r.json();
+    assert.equal(accepted.mode, "yolo");
+    assert.equal(accepted.permissionMode, "full-access");
+    const job = await (await fetch(`${BASE}/api/jobs/${accepted.jobId}`, { headers: auth })).json();
+    assert.equal(job.mode, "yolo");
+    assert.equal(job.permissionMode, "full-access");
+    for (const fields of [{ permissionMode: "allow-all" }, { permissionMode: "yolo" }, { mode: "yolo", permissionMode: "full-access" }]) {
+      const replay = await chat({ ...payload, ...fields }, headers);
+      assert.equal(replay.status, 200);
+      const body = await replay.json();
+      assert.equal(body.jobId, accepted.jobId);
+      assert.equal(body.replayed, true);
+      assert.equal(body.mode, "yolo");
+      assert.equal(body.permissionMode, "full-access");
+    }
+    const conflict = await chat({ ...payload, permissionMode: "ask" }, headers);
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "IDEMPOTENCY_CONFLICT");
+    const { events } = await collectSse(accepted.jobId);
+    assert.equal(events.at(-1)?.status, "succeeded");
+    const detail = await (await fetch(`${BASE}/api/sessions/${events.at(-1).sessionId}`, { headers: auth })).json();
+    assert.equal(detail.session.permissionMode, "full-access", "web-only session reads back the last job's mode");
+  });
+});
+
+describe("session permission readback", () => {
+  it("prefers persisted permission, falling back for malformed JSON and old schema", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { SessionStore } = await import("../server/sessions.js");
+    const home2 = mkdtempSync(join(tmpdir(), "zc-permission-"));
+    const ws2 = mkdtempSync(join(tmpdir(), "zc-permission-ws-"));
+    const dbPath = join(home2, "cli", "db", "db.sqlite");
+    mkdirSync(join(home2, "cli", "db"), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    let proc;
+    try {
+      db.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER);
+        CREATE TABLE model_usage (session_id TEXT, provider_id TEXT, model_id TEXT, variant TEXT, mode TEXT, started_at INTEGER);
+        CREATE TABLE session_target (session_id TEXT PRIMARY KEY, objective TEXT, status TEXT, tokens_used INTEGER, time_used_seconds INTEGER, time_created INTEGER, time_updated INTEGER);
+      `);
+      db.prepare("INSERT INTO session VALUES (?, ?, ?, 1, 2)").run("sess_perm", "Permission probe", ws2);
+      db.exec("INSERT INTO model_usage VALUES ('sess_perm', 'fake', 'model', NULL, 'build', 2)");
+      const store = new SessionStore(dbPath);
+      const boot = await bootServer(PORT + 9, { homeDir: home2, wsDir: ws2 });
+      proc = boot.proc;
+      const detail = async () => {
+        const r = await fetch(`${boot.base}/api/sessions/sess_perm`, { headers: auth });
+        const { session, error } = await r.json();
+        assert.equal(r.status, 200, error);
+        return [session.mode, session.permissionMode];
+      };
+      assert.equal(store.get("sess_perm").mode, null, "column absent");
+      assert.deepEqual(await detail(), ["build", "build"]);
+      db.exec("ALTER TABLE session ADD COLUMN permission TEXT");
+      const writePermission = db.prepare("UPDATE session SET permission = ? WHERE id = 'sess_perm'");
+      writePermission.run('{"mode":"yolo"}');
+      assert.equal(store.get("sess_perm").mode, "yolo");
+      assert.deepEqual(await detail(), ["yolo", "full-access"]);
+      writePermission.run('{not valid json');
+      assert.equal(store.get("sess_perm").mode, null);
+      assert.deepEqual(await detail(), ["build", "build"]);
+      db.exec("DELETE FROM model_usage");
+      assert.deepEqual(await detail(), [null, null]);
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        const exited = new Promise((resolve) => proc.once("exit", resolve));
+        proc.kill();
+        await exited;
+      }
+      db.close();
+      rmSync(home2, { recursive: true, force: true });
+      rmSync(ws2, { recursive: true, force: true });
     }
   });
 });
@@ -1168,9 +1261,9 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     assert.equal(r1.status, 202);
     const j1 = await r1.json();
     assert.equal(j1.queued, false);
-    const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test", model: "zai/glm-5.3-flash", mode: "build", reasoningLevel: "enabled" });
-    assert.equal(r2.status, 202);
+    const r2 = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test", model: "zai/glm-5.3-flash", mode: undefined, permissionMode: "ask", reasoningLevel: "enabled", requestId: "queued-mode-probe" });
     const j2 = await r2.json();
+    assert.equal(r2.status, 202, j2.error);
     assert.equal(j2.queued, true);
     assert.equal(j2.position, 1);
     assert.equal(j2.status, "queued");
@@ -1182,9 +1275,32 @@ describe("ZPAR-005 & ZPAR-008: Concurrency, idempotency conflict, and job cancel
     // ZWUI-101 enqueue contract: chosen model/mode/reasoning persist on the queued entry
     assert.equal(jq.queue[0].model, "zai/glm-5.3-flash");
     assert.equal(jq.queue[0].mode, "build");
+    assert.equal(jq.queue[0].permissionMode, "build");
     assert.equal(jq.queue[0].reasoningLevel, "enabled");
-    const rs = await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth });
-    assert.equal((await rs.json()).status, "queued");
+    const edit = (body) => fetch(`${BASE}/api/jobs/${j2.jobId}/queued`, {
+      method: "PATCH", headers: auth, body: JSON.stringify(body),
+    });
+    for (const fields of [{ mode: "plan", permissionMode: "allow-all" }, { permissionMode: "invalid" }]) {
+      const badEdit = await edit({ text: "must not mutate", ...fields });
+      assert.equal(badEdit.status, 400);
+      assert.equal((await badEdit.json()).code, "BAD_MODE");
+    }
+    const emptyEdit = await edit({});
+    assert.equal(emptyEdit.status, 400);
+    await emptyEdit.json();
+    const unchanged = await (await fetch(`${BASE}/api/sessions/sess_busy_test/queue`, { headers: auth })).json();
+    assert.deepEqual(unchanged.queue, jq.queue, "invalid edits do not mutate mode or text");
+    const editR = await edit({ permissionMode: "allow-all" });
+    assert.equal(editR.status, 200);
+    const { queue: edited } = await editR.json();
+    assert.deepEqual(edited[0], { ...jq.queue[0], mode: "yolo", permissionMode: "full-access" });
+    const queuedJob = await (await fetch(`${BASE}/api/jobs/${j2.jobId}`, { headers: auth })).json();
+    assert.equal(queuedJob.status, "queued");
+    assert.equal(queuedJob.mode, "yolo");
+    assert.equal(queuedJob.permissionMode, "full-access");
+    const replay = await chat({ text: "run 2 while busy", sessionId: "sess_busy_test", model: "zai/glm-5.3-flash", mode: "build", reasoningLevel: "enabled", requestId: "queued-mode-probe" });
+    assert.equal(replay.status, 200, "PATCH does not rewrite original POST identity");
+    assert.equal((await replay.json()).permissionMode, "full-access", "replay reports current queued mode");
     const rBad = await chat({ text: "x", sessionId: "sess_busy_test", model: "nope/not-a-model" });
     assert.equal(rBad.status, 400);
     assert.equal((await rBad.json()).code, "BAD_MODEL");
@@ -2320,7 +2436,7 @@ describe("review follow-ups", () => {
     const { proc, base } = await bootServer(PORT + 8, { homeDir: home2, wsDir: ws2, env: { ZCODE_JOB_RETENTION_MS: "400" } });
     try {
       const H = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
-      const chatR = await fetch(`${base}/api/chat`, { method: "POST", headers: H, body: JSON.stringify({ text: "retention probe", cwd: ws2, mode: "build" }) });
+      const chatR = await fetch(`${base}/api/chat`, { method: "POST", headers: H, body: JSON.stringify({ text: "retention probe", cwd: ws2, permissionMode: "full-access" }) });
       const { jobId } = await chatR.json();
       let sid = null;
       for (let i = 0; i < 40; i++) {
@@ -2343,6 +2459,8 @@ describe("review follow-ups", () => {
       assert.equal(dj.runActive, false);
       assert.equal(dj.session.directory, ws2, "directory preserved by the record");
       assert.equal(dj.session.title, "retention probe", "title preserved by the record");
+      assert.equal(dj.session.mode, "yolo");
+      assert.equal(dj.session.permissionMode, "full-access");
       assert.ok(Number(dj.session.createdAt) > 0, "createdAt preserved by the record");
     } finally {
       proc.kill();

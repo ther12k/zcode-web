@@ -12,6 +12,7 @@ import { mkdirSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { directoryScope } from "./directory-scope.js";
 import { sliceDaily } from "./analytics.js";
+import { canonicalPermissionMode } from "./permission-mode.mjs";
 
 // Analytics snapshots rebuild in the background at most this often — the
 // full token scan is far too heavy to run per request on a large store.
@@ -314,19 +315,33 @@ export class SessionStore {
   }
 
   get(sessionId) {
-    const rows = this.query(
-      `SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ?`,
-      [sessionId]
-    );
-    return rows[0]
-      ? {
-          id: rows[0].id,
-          title: rows[0].title,
-          directory: rows[0].directory,
-          createdAt: Number(rows[0].time_created),
-          updatedAt: Number(rows[0].time_updated),
-        }
-      : null;
+    // Older stores lack the permission column; fall back to base fields.
+    let row;
+    try {
+      [row] = this.query(
+        `SELECT id, title, directory, time_created, time_updated, permission FROM session WHERE id = ?`,
+        [sessionId]
+      );
+    } catch {
+      [row] = this.query(
+        `SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ?`,
+        [sessionId]
+      );
+    }
+    if (!row) return null;
+    let mode = null;
+    if (typeof row.permission === "string") {
+      try { mode = canonicalPermissionMode(JSON.parse(row.permission)?.mode); }
+      catch { /* malformed or legacy permission data */ }
+    }
+    return {
+      id: row.id,
+      title: row.title,
+      directory: row.directory,
+      createdAt: Number(row.time_created),
+      updatedAt: Number(row.time_updated),
+      mode,
+    };
   }
 
   // Renderable transcript: user/assistant turns with their text parts.

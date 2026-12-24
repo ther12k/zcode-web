@@ -20,6 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
+import { defaultPermissionMode, sessionPermissionMode } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -104,7 +105,16 @@ export function ChatPanel({
   const [recentModelRefs, setRecentModelRefs] = useState(() => loadPrefs().recentModels);
   const modelSearchInput = useRef<HTMLInputElement>(null);
   const modelLoadSeq = useRef(0);
-  const [mode, setMode] = useState(defaultMode);
+  const [modeChoice, setModeChoice] = useState<{ key: string; mode: string } | null>(null);
+  const modeChange = useRef(0);
+  const mode = modeChoice?.key === runKey && modes.includes(modeChoice.mode)
+    ? modeChoice.mode : defaultPermissionMode(defaultMode, modes);
+  const selectMode = useCallback((next: string) => {
+    if (!modes.includes(next)) return;
+    modeChange.current += 1;
+    setModeChoice({ key: runKey, mode: next });
+    if (next !== "yolo") savePrefs({ mode: next });
+  }, [modes, runKey]);
   const [model, setModel] = useState("");
   const [menu, setMenu] = useState<"mode" | "model" | "project" | "view" | "reasoning" | null>(null);
   // per-turn action menu ("…" byline control) — keyed by turn id
@@ -368,12 +378,21 @@ export function ChatPanel({
     stickToBottom.current = true;
     setHistory({ turns: [], total: 0, hasMore: false });
     setHistoryLoading(true);
+    const modeChangeAtLoad = modeChange.current;
     void client.session(sessionId, HISTORY_PAGE, 0)
-      .then((d) => { if (alive) applySessionPage(d); })
+      .then((d) => {
+        if (!alive || activeSessionRef.current !== sessionId || d.session?.id !== sessionId) return;
+        applySessionPage(d);
+        // Only the full load syncs permissions. Polls must not overwrite a
+        // composer choice for the next send, even on the same session.
+        if (modeChange.current !== modeChangeAtLoad) return;
+        const storedMode = sessionPermissionMode(d.session, modes);
+        setModeChoice(storedMode ? { key: sessionId, mode: storedMode } : null);
+      })
       .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });
     return () => { alive = false; };
-  }, [sessionId, client, onNotify, reloadKey, applySessionPage]);
+  }, [sessionId, client, onNotify, reloadKey, applySessionPage, modes]);
   // a session switch invalidates any recorded adoption — it belonged to the
   // previous conversation and must never attach a stream to another one
   useEffect(() => { pendingAdoptionRef.current = null; }, [sessionId]);
@@ -662,7 +681,7 @@ export function ChatPanel({
         name: m,
         desc: `Switch to ${m} mode`,
         group: "Mode",
-        run: () => { setMode(m); savePrefs({ mode: m }); },
+        run: () => selectMode(m),
       })),
       { name: "model", desc: "Choose the model", group: "Chat", run: () => { setMenu("model"); } },
       { name: "stop", desc: "Stop the running turn", group: "Chat", run: () => { stopRunRef.current?.(); } },
@@ -686,7 +705,7 @@ export function ChatPanel({
       run: () => {},
     }));
     return [...local, ...cliBuiltins, ...custom];
-  }, [modes, customCommands, onSlashAction]);
+  }, [modes, customCommands, onSlashAction, selectMode]);
   // palette shows while the draft is exactly "/query" (no space yet) and
   // wasn't dismissed with Escape for this draft
   const [cmdDismissed, setCmdDismissed] = useState(false);
@@ -1940,8 +1959,8 @@ export function ChatPanel({
                     </button>
                   ) : null}
                 </span>
-                {mode === "plan" && (
-                  <button className="plan-apply" onClick={() => { setMode("build"); savePrefs({ mode: "build" }); textarea.current?.focus(); }}>
+                {mode === "plan" && modes.includes("build") && (
+                  <button className="plan-apply" onClick={() => { selectMode("build"); textarea.current?.focus(); }}>
                     <SquarePen size={12} />Switch to Build to apply
                   </button>
                 )}
@@ -2216,7 +2235,7 @@ export function ChatPanel({
                             if (e.key === "Enter") {
                               e.preventDefault();
                               const text = editingQueued.text.trim();
-                              if (text) void client.editQueuedSend(q.jobId, text)
+                              if (text) void client.editQueuedSend(q.jobId, { text })
                                 .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
                                 .catch(() => setEditingQueued(null));
                             }
@@ -2227,7 +2246,7 @@ export function ChatPanel({
                           onClick={() => {
                             const text = editingQueued.text.trim();
                             if (!text) return;
-                            void client.editQueuedSend(q.jobId, text)
+                            void client.editQueuedSend(q.jobId, { text })
                               .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
                               .catch(() => setEditingQueued(null));
                           }}>Save</button>
@@ -2235,7 +2254,7 @@ export function ChatPanel({
                     ) : (
                       <>
                         <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
-                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode === "yolo" ? "Full access" : q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
                         <button type="button" className="queued-item-edit" aria-label={`Edit queued send: ${q.text.slice(0, 20)}`}
                           onClick={() => setEditingQueued({ jobId: q.jobId, text: q.text })}>✎</button>
                       </>
@@ -2329,24 +2348,24 @@ export function ChatPanel({
                 <IconButton label="Attach a file" onClick={() => fileInput.current?.click()}><Plus size={17} /></IconButton>
               </div>
               <div className="composer-menu-wrap">
-                <button className="mode-picker" aria-haspopup="menu" aria-expanded={menu === "mode"} onClick={() => setMenu(menu === "mode" ? null : "mode")}>
-                  <ShieldCheck size={13} /><span>{mode === "yolo" ? "Full access" : mode}</span><ChevronDown size={11} />
+                <button className="mode-picker" aria-label={`Permission mode: ${mode === "yolo" ? "Full access" : mode.charAt(0).toUpperCase() + mode.slice(1)}`} aria-haspopup="menu" aria-expanded={menu === "mode"} onClick={() => setMenu(menu === "mode" ? null : "mode")}>
+                  <ShieldCheck size={13} /><span>{mode === "yolo" ? "Full access" : mode.charAt(0).toUpperCase() + mode.slice(1)}</span><ChevronDown size={11} />
                 </button>
                 {menu === "mode" && (
-                  <div className="popover mode-popover" role="menu" aria-label="Execution mode">
-                    <div className="popover-label">EXECUTION MODE</div>
+                  <div className="popover mode-popover" role="menu" aria-label="Permission mode">
+                    <div className="popover-label">PERMISSION MODE</div>
                     {modes.map((m) => ({
                       id: m,
                       // the desktop's display name for the unrestricted mode
                       label: m === "yolo" ? "Full access" : m.charAt(0).toUpperCase() + m.slice(1),
                       description: ({
                         plan: "Think it through before building",
-                        build: "Make changes to project files",
+                        build: "Ask before running sensitive tools",
                         edit: "Edit files with confirmation",
-                        yolo: "Run without asking (trusted repos)",
-                      } as Record<string, string>)[m] || "Server-advertised execution mode",
+                        yolo: "Run tools without asking",
+                      } as Record<string, string>)[m] || "Server-advertised permission mode",
                     })).map((item) => (
-                      <button key={item.id} role="menuitemradio" aria-checked={mode === item.id} onClick={() => { setMode(item.id); savePrefs({ mode: item.id }); setMenu(null); }}>
+                      <button key={item.id} role="menuitemradio" aria-checked={mode === item.id} onClick={() => { selectMode(item.id); setMenu(null); }}>
                         {item.id === "plan" ? <MessageSquare size={15} /> : item.id === "yolo" ? <ShieldCheck size={15} /> : <SquarePen size={15} />}
                         <span><b>{item.label}</b><small>{item.description}</small></span>
                         {mode === item.id && <Check size={13} className="success-text" />}

@@ -76,7 +76,7 @@ describe("run manager", () => {
     const first = submitRun("sess_busy", submission({ requestId: "req-a", sessionId: "sess_busy" }), client as unknown as ApiClient);
     await vi.waitFor(() => expect(client.chat).toHaveBeenCalled());
     const second = submitRun("sess_busy", submission({ requestId: "req-b", sessionId: "sess_busy" }), client as unknown as ApiClient);
-    release({ jobId: "jA", sessionId: "sess_busy" });
+    release({ jobId: "jA", sessionId: "sess_busy", cwd: "/w", mode: "plan", permissionMode: "plan", model: null });
     await first;
     await second;
     expect(client.chat).toHaveBeenCalledTimes(1);

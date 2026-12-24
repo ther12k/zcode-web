@@ -1529,7 +1529,7 @@ test("model picker groups providers, searches flexibly, and refreshes live confi
 
 test("ZWUI-080: composer and shell menus expose menu semantics", async ({ page }) => {
   // role+name, not .mode-picker: the reasoning picker shares that class
-  const modeButton = page.getByRole("button", { name: "build", exact: true });
+  const modeButton = page.getByRole("button", { name: "Permission mode: Build", exact: true });
   await expect(modeButton).toHaveAttribute("aria-haspopup", "menu");
   await expect(modeButton).toHaveAttribute("aria-expanded", "false");
   await modeButton.click();

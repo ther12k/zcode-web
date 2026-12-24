@@ -17,6 +17,7 @@ import { isAbsolute, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { AgentHostRegistry } from "./agent-host.mjs";
 import { RealtimeBus } from "./realtime.js";
+import { modeFields } from "./permission-mode.mjs";
 
 export const config = {
   cliEntry: process.env.ZCODE_CLI_ENTRY || "/opt/zcode/zcode.cjs",
@@ -277,7 +278,7 @@ export class JobManager {
       position: i + 1,
       text: String(e.job.text || "").slice(0, 200),
       model: e.job.modelRef,
-      mode: e.job.mode,
+      ...modeFields(e.job.mode),
       reasoningLevel: e.job.reasoningLevel,
       createdAt: e.job.createdAt,
     }));
@@ -409,15 +410,15 @@ export class JobManager {
     });
   }
 
-  /** ZWUI-104: edit a still-queued send's text in place (panel edit). */
-  editQueued(jobId, text) {
+  /** Edit a still-queued send in place; its original POST identity is unchanged. */
+  editQueued(jobId, { text, mode }) {
     const job = this.jobs.get(jobId);
     if (!job || job.status !== "queued") return null;
     const q = this.sessionQueues.get(job.sessionId) || [];
     const entry = q.find((e) => e.job.id === jobId);
     if (!entry) return null;
-    job.text = text;
-    entry.opts.text = text;
+    if (text !== undefined) job.text = entry.opts.text = text;
+    if (mode !== undefined) job.mode = entry.opts.mode = mode;
     this.emitQueue(job.sessionId);
     return this.queueForSession(job.sessionId);
   }
@@ -1017,8 +1018,6 @@ export class JobManager {
             "Your message was NOT sent — retry sending.",
           );
         }
-        if (stored) stored.mode = mode;
-        else host.sessions.set(sessionId, { mode });
       }
       if (!resumed && !job.resumeSessionId) {
         record({ kind: "line", line: { type: "session.created", sessionId, payload: {} } });
@@ -1277,6 +1276,7 @@ export class JobManager {
           finishedAt: job.finishedAt,
           text: String(job.text || "").slice(0, 200),
           cwd: job.cwd,
+          mode: key === job.sessionId ? job.mode : null,
           createdAt: job.createdAt,
           terminalRecord: true,
         });

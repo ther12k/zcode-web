@@ -95,6 +95,7 @@ UI (`+ project`) or `git clone` into the volume.
 | `ZCODE_MAX_JOBS` | `3` | Concurrent CLI runs |
 | `ZCODE_JOB_TIMEOUT_MS` | `900000` | Hard stop for a single agent run (15 min) |
 | `ZCODE_BRIDGE_ENGINE` | `prompt` | Execution engine: `prompt` = one-shot CLI per message; `agent` = long-lived agent-server per workspace with native `session/stop` cancellation (CLI ≥ 0.16.9; attachment uploads still use the prompt engine) |
+| `ZCODE_AGENT_PERM_UI` | `1` | Set to `0` to deny ordinary agent-server permission requests, even in Full access. The existing dynamic-workflow confirmation policy is unchanged. |
 | `ZCODE_CLI_NODE` | *(inherited runtime)* | Explicit Node ≥ 24 executable that runs the CLI child (required under a Bun-hosted server) |
 | `ZCODE_ENABLE_FILES` | `0` | Read-only file list/read API for the Code inspector |
 | `ZCODE_ENABLE_GIT` | `0` | Read-only git status/diff API for the Changes inspector and branch chip |
@@ -162,10 +163,12 @@ flag-gated and restricted to allowed roots.
 | GET | `/api/sessions/recent?root=…` | Recent sessions across a root |
 | GET | `/api/sessions/:id` | Session metadata + text transcript |
 | POST | `/api/sessions/:id/rename` | Rename a session (the one documented write to the CLI's session DB: `title`, `title_source='user'`) |
-| POST | `/api/chat` | `{text, sessionId?, cwd?, mode?, model?, attachments?[]}` → `{jobId}` (idempotent by `X-Request-Id`) |
+| POST | `/api/chat` | `{text, sessionId?, cwd?, mode?, permissionMode?, model?, attachments?[]}` → `{jobId, mode, permissionMode, …}` (idempotent by `X-Request-Id`) |
 | GET | `/api/events/:jobId` | Ticketed SSE stream of CLI events for a job |
 | POST | `/api/sse-ticket` | Exchange the bearer token for a short-lived, single-use, job-scoped SSE ticket |
-| GET | `/api/jobs/:id` | Job status (reconciliation for dropped streams) |
+| GET | `/api/jobs/:id` | Job status with `mode` and `permissionMode` (reconciliation for dropped streams) |
+| GET | `/api/sessions/:id/queue` | Queued sends for a session, with `mode` and `permissionMode` per entry |
+| PATCH | `/api/jobs/:id/queued` | Update a waiting send with `{text?, mode?, permissionMode?}` (supply at least one) |
 | POST | `/api/jobs/:id/cancel` | Kill a running job (whole process tree) |
 | POST | `/api/upload` | Upload image or file attachment (base64 JSON body) |
 | GET | `/api/uploads/:file` | Serve an uploaded attachment file |
@@ -183,6 +186,15 @@ flag-gated and restricted to allowed roots.
 | GET | `/api/preview/capability` | Whether static preview is on (`ZCODE_ENABLE_PREVIEW=1` and `ZCODE_PREVIEW_ORIGIN`) |
 | POST | `/api/preview/build` | Build a script-stripped static snapshot of a project |
 | GET | `/api/preview/:id/:asset` | Serve snapshot assets (isolated, no scripts) |
+
+`permissionMode: "full-access"` (also `"allow-all"` or `"yolo"`) selects engine
+mode `yolo`. `"ask"` and `"build"` select `build`; `"edit"` and `"plan"` pass
+through. Explicit modes must be enabled in `ZCODE_ALLOWED_MODES`, and supplying
+both fields requires them to agree. Omitting both on chat sends defaults to
+`plan` if enabled; otherwise the caller must choose. Readback uses `"full-access"`
+for `yolo` and the engine mode name for other modes. On the agent bridge, Full
+access approves ordinary tool requests only for the exact session with confirmed
+`yolo` mode and does not add persistent allow rules.
 
 ## Notes & limitations
 
