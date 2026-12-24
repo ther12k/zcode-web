@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { choosePermission, confirmPermissionChoice, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncAllowed, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
 
 const session = { id: "sess_test", title: "test", directory: "/w", createdAt: 1, updatedAt: 2 };
 const lastModel = { providerId: "fake", modelId: "test", mode: "edit" };
@@ -62,5 +62,21 @@ describe("permission picker", () => {
     // a newer local selection of a different mode is not confirmed away
     const newer = choosePermission(choices, "sess_a", "edit");
     expect(confirmPermissionChoice(newer, "sess_a", "yolo")).toEqual(newer);
+  });
+
+  it("stale session GET arriving after send success cannot restore Full access", () => {
+    // session persisted yolo; user selects Build (change 1) and sends;
+    // reopen load starts at change 1 and captures stale stored yolo;
+    // send succeeds, confirming Build and invalidating in-flight loads (change 2)
+    let choices = choosePermission({}, "sess_a", "build");
+    const changeAtLoad = 1;
+    choices = confirmPermissionChoice(choices, "sess_a", "build");
+    const currentChange = 2;
+    if (permissionSyncAllowed(changeAtLoad, currentChange)) {
+      choices = syncPermissionChoice(choices, "sess_a", "yolo");
+    }
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: false });
+    // a load started after the confirm syncs normally (external switch wins)
+    expect(permissionSyncAllowed(2, 2)).toBe(true);
   });
 });

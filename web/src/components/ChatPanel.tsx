@@ -20,7 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
-import { choosePermission, confirmPermissionChoice, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncAllowed, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -390,7 +390,7 @@ export function ChatPanel({
         applySessionPage(d);
         // Only the full load syncs permissions. Polls must not overwrite a
         // composer choice for the next send, even on the same session.
-        if (modeChange.current !== modeChangeAtLoad) return;
+        if (!permissionSyncAllowed(modeChangeAtLoad, modeChange.current)) return;
         const storedMode = sessionPermissionMode(d.session, modesRef.current);
         setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
       })
@@ -602,8 +602,13 @@ export function ChatPanel({
     // confirm the dirty choice so a later external switch + reload wins
     if (run.phase === "succeeded" && run.sessionId) {
       const submitted = runs.lastSubmission(`${cwd}::${run.sessionId}`) ?? runs.lastSubmission(`${cwd}::${runKey}`);
-      if (submitted) setModeChoices((choices) => confirmPermissionChoice(
+      if (submitted) {
+        // invalidate session loads still in flight: their stored mode may
+        // predate this send's switch and must not restore the old mode
+        modeChange.current += 1;
+        setModeChoices((choices) => confirmPermissionChoice(
         promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode));
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run.phase]);

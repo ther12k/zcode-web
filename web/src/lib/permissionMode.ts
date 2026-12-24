@@ -66,3 +66,13 @@ export function confirmPermissionChoice(choices: PermissionChoices, key: string,
   if (!current?.dirty || current.mode !== mode) return choices;
   return { ...choices, [key]: { mode, dirty: false } };
 }
+
+// A session load may only sync the picker if no permission-relevant event
+// (user selection, or a send confirming a mode) happened while it was in
+// flight. Otherwise its stored mode may predate that event — e.g. a GET
+// that captured yolo before a Build send switched the session, arriving
+// after success cleared the Build choice's dirty flag, would silently
+// restore Full access.
+export function permissionSyncAllowed(changeAtLoad: number, currentChange: number): boolean {
+  return changeAtLoad === currentChange;
+}
