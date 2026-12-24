@@ -166,14 +166,15 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.getByRole("tab", { name: /a3/ }).getAttribute("aria-selected")).toBe("true");
   });
 
-  it("reopen during pending last-tab kill does not auto-create", async () => {
+  it.each(["hide/reopen", "keyed remount"])("%s during pending last-tab kill does not auto-create", async (transition) => {
     const { client, raw, lists, kills } = makeClient();
-    const view = render(drawer(client, "/a"));
+    const view = render(drawer(client, "/a", true, "a"));
     await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
     fireEvent.click(screen.getByLabelText("Close shell tab 1"));
     fireEvent.click(screen.getByRole("button", { name: "Close shell" })); // kill pending
-    view.rerender(drawer(client, "/a", false));
-    view.rerender(drawer(client, "/a", true));
+    if (transition === "keyed remount") view.rerender(drawer(client, "/b", true, "b"));
+    else view.rerender(drawer(client, "/a", false, "a"));
+    view.rerender(drawer(client, "/a", true, "a"));
     await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // backend already killed
     expect(raw.createShell).not.toHaveBeenCalled();
     await act(async () => kills[0].resolve({}));
@@ -550,8 +551,7 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
     expect(screen.getByRole("tab", { name: /survivor/, selected: true })).toBeTruthy();
 
-    // The next instance has no local killed-ID set, so the shared cache
-    // must have forgotten the killed creation as well.
+    // A failed list on the next instance restores only the live retained creation.
     view.rerender(drawer(client, cwd, true, cwd));
     await act(async () => lists.get(cwd)![3].reject(new Error("remount list failed")));
     expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
@@ -591,6 +591,97 @@ describe("ProjectShellDrawer project fencing", () => {
     // The reconciliation started after the create, so its omission is authoritative.
     await act(async () => lists.get(cwd)![2].resolve(listOk(cwd, [])));
     expect(screen.queryByRole("tab", { name: /late/ })).toBeNull();
+  });
+
+  it("keyed A→B→A does not duplicate an auto-create while the first POST is pending", async () => {
+    const a = "/a", b = "/b";
+    const { client, raw, lists, creates } = makeClient();
+    const view = render(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![0].resolve(listOk(a, [])));
+    expect(raw.createShell).toHaveBeenCalledExactlyOnceWith(a);
+
+    view.rerender(drawer(client, b, true, b));
+    await act(async () => lists.get(b)![0].resolve(listOk(b, [shell("b1", b)])));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![1].resolve(listOk(a, []))); // first A POST still pending
+    expect(raw.createShell).toHaveBeenCalledExactlyOnceWith(a);
+
+    const created = shell("late-a", a);
+    await act(async () => creates[0].resolve({ shell: created }));
+    await act(async () => lists.get(a)![2].resolve(listOk(a, [created])));
+    expect(screen.getByRole("tab", { name: /late-a/, selected: true })).toBeTruthy();
+  });
+
+  it("a stale creation merges with a successful returning list queued in the same batch", async () => {
+    const a = "/a", b = "/b";
+    const { client, lists, creates } = makeClient();
+    const view = render(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![0].resolve(listOk(a, []))); // old A auto-create pending
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => {
+      lists.get(a)![1].resolve(listOk(a, [shell("listed-first", a), shell("listed-second", a)]));
+      creates[0].resolve({ shell: shell("late-a", a) });
+    });
+    expect(screen.getByRole("tab", { name: /listed-first/, selected: true })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /late-a/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /listed-second/ }));
+
+    await act(async () => lists.get(a)![2].reject(new Error("reconcile failed")));
+    expect(screen.getByRole("alert").textContent).toContain("reconcile failed");
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(screen.getByRole("tab", { name: /listed-second/, selected: true })).toBeTruthy();
+  });
+
+  it.each(["open", "hidden"])("a kill confirmed by the old keyed drawer removes the returning pre-kill tab (%s)", async (visibility) => {
+    const a = "/a", b = "/b";
+    const { client, raw, lists, kills } = makeClient();
+    const view = render(drawer(client, a, true, a));
+    const doomed = shell("doomed", a);
+    await act(async () => lists.get(a)![0].resolve(listOk(a, [doomed])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![1].resolve(listOk(a, [doomed])));
+    expect(screen.getByRole("tab", { name: /doomed/ })).toBeTruthy();
+
+    if (visibility === "hidden") view.rerender(drawer(client, a, false, a));
+    await act(async () => kills[0].resolve({}));
+    if (visibility === "hidden") view.rerender(drawer(client, a, true, a));
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+    await act(async () => lists.get(a)![2].reject(new Error("reconcile failed")));
+    expect(screen.getByRole("alert").textContent).toContain("reconcile failed");
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![3].resolve(listOk(a, [doomed])));
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull(); // shared kill fence
+    expect(raw.createShell).not.toHaveBeenCalled(); // confirmed explicit close suppresses auto-create
+  });
+
+  it("a returning drawer's kill fences the old create response across another failed remount", async () => {
+    const a = "/a", b = "/b";
+    const { client, lists, creates, kills } = makeClient();
+    const view = render(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![0].resolve(listOk(a, []))); // old A auto-create pending
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    const doomed = shell("doomed", a);
+    await act(async () => lists.get(a)![1].resolve(listOk(a, [doomed]))); // GET sees the shell before its POST returns
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    await act(async () => creates[0].resolve({ shell: doomed }));
+    const resurfacedBeforeRemount = screen.queryByRole("tab", { name: /doomed/ });
+
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)!.at(-1)!.reject(new Error("remount list failed")));
+    expect(screen.getByRole("alert").textContent).toContain("remount list failed");
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+    expect(resurfacedBeforeRemount).toBeNull();
   });
 
   it("confirmed stale manual creation survives failed reconciliation", async () => {
