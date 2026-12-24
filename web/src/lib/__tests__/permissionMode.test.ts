@@ -53,9 +53,9 @@ describe("permission picker", () => {
   });
 
   it("confirmed send clears dirty so a later external switch wins on reload", () => {
-    let choices = choosePermission({}, "sess_a", "yolo");
-    choices = confirmPermissionChoice(choices, "sess_a", "yolo");
-    expect(choices.sess_a).toEqual({ mode: "yolo", dirty: false });
+    let choices = choosePermission({}, "sess_a", "yolo", 1);
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo", 1);
+    expect(choices.sess_a).toEqual({ mode: "yolo", dirty: false, rev: 1 });
     // external client switched to Ask; reload sync now applies build
     expect(syncPermissionChoice(choices, "sess_a", "build").sess_a)
       .toEqual({ mode: "build", dirty: false });
@@ -68,14 +68,14 @@ describe("permission picker", () => {
     // session persisted yolo; user selects Build (change 1) and sends;
     // reopen load starts at change 1 and captures stale stored yolo;
     // send succeeds, confirming Build and invalidating in-flight loads (change 2)
-    let choices = choosePermission({}, "sess_a", "build");
+    let choices = choosePermission({}, "sess_a", "build", 1);
     const changeAtLoad = 1;
-    choices = confirmPermissionChoice(choices, "sess_a", "build");
+    choices = confirmPermissionChoice(choices, "sess_a", "build", 1);
     const currentChange = 2;
     if (permissionSyncAllowed(changeAtLoad, currentChange)) {
       choices = syncPermissionChoice(choices, "sess_a", "yolo");
     }
-    expect(choices.sess_a).toEqual({ mode: "build", dirty: false });
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: false, rev: 1 });
     // a load started after the confirm syncs normally (external switch wins)
     expect(permissionSyncAllowed(2, 2)).toBe(true);
   });
@@ -85,8 +85,8 @@ describe("permission picker", () => {
     // offscreen; external client switches A to Ask; return to A: confirm
     // (by request identity, before load) clears dirty, load captures the
     // post-confirm sequence, stored Ask syncs
-    let choices = choosePermission({}, "sess_a", "yolo");
-    choices = confirmPermissionChoice(choices, "sess_a", "yolo");
+    let choices = choosePermission({}, "sess_a", "yolo", 1);
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo", 1);
     const confirmSeqAtLoad = 1; // load issued after confirm effect
     expect(permissionSyncAllowed(1, 1, confirmSeqAtLoad, 1)).toBe(true);
     choices = syncPermissionChoice(choices, "sess_a", "build");
@@ -101,7 +101,7 @@ describe("permission picker", () => {
     // the fresh read syncs Ask over the confirmed Full choice
     expect(permissionSyncDecision(1, 1, 0, 1, 0)).toBe("retry");
     expect(permissionSyncDecision(1, 1, 1, 1, 1)).toBe("sync");
-    let choices = confirmPermissionChoice(choosePermission({}, "sess_a", "yolo"), "sess_a", "yolo");
+    let choices = confirmPermissionChoice(choosePermission({}, "sess_a", "yolo", 1), "sess_a", "yolo", 1);
     choices = syncPermissionChoice(choices, "sess_a", "build");
     expect(choices.sess_a).toEqual({ mode: "build", dirty: false });
     // user selection during flight aborts; retries are bounded
@@ -126,5 +126,14 @@ describe("permission picker", () => {
     expect(syncPermissionChoice(choices, "sess_a", "build")).toEqual(choices);
     // the rev2 submission's own success does confirm it
     expect(confirmPermissionChoice(choices, "sess_a", "yolo", 2).sess_a.dirty).toBe(false);
+  });
+
+  it("submission from a clean choice cannot confirm a newer dirty choice", () => {
+    // clean Build send (no recorded revision); external Full; user reselects
+    // Build dirty rev2; delayed clean-send success must not clear it
+    let choices = choosePermission({}, "sess_a", "build", 2);
+    choices = confirmPermissionChoice(choices, "sess_a", "build", undefined);
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: true, rev: 2 });
+    expect(syncPermissionChoice(choices, "sess_a", "yolo")).toEqual(choices);
   });
 });

@@ -72,7 +72,9 @@ export function confirmPermissionChoice(choices: PermissionChoices, key: string,
   // Only the exact selection revision that was submitted may be confirmed:
   // an older turn's delayed success must not clear a newer explicit choice
   // of the same mode made after an external switch.
-  if (rev !== undefined && current.rev !== rev) return choices;
+  // A submission with no recorded revision (sent from a clean/stored
+  // choice) must never confirm a dirty choice selected after it.
+  if (rev === undefined || current.rev !== rev) return choices;
   return { ...choices, [key]: { mode, dirty: false, rev: current.rev } };
 }
 
