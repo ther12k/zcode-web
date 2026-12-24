@@ -56,8 +56,8 @@ function makeClient() {
   return { client: client as unknown as ApiClient, raw: client, lists, creates, kills, restarts };
 }
 
-const drawer = (client: ApiClient, cwd: string, open = true) => (
-  <ProjectShellDrawer open={open} cwd={cwd} client={client} onClose={() => {}} onNotify={() => {}} />
+const drawer = (client: ApiClient, cwd: string, open = true, key?: string) => (
+  <ProjectShellDrawer key={key} open={open} cwd={cwd} client={client} onClose={() => {}} onNotify={() => {}} />
 );
 const listOk = (cwd: string, shells: ProjectShellInfo[]) => ({ cwd, shells, capability: cap });
 
@@ -507,6 +507,90 @@ describe("ProjectShellDrawer project fencing", () => {
     await act(async () => lists.get("/a")![2].reject(new Error("reconcile down"))); // reconciliation fails too
     expect(screen.getByRole("tab", { name: /autoA/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.queryByText(/b1/)).toBeNull();
+  });
+
+  it("an acknowledged creation does not return after a later list omits it", async () => {
+    const cwd = "/deleted-creation";
+    const { client, lists, creates } = makeClient();
+    const existing = shell("existing", cwd);
+    const created = shell("deleted-elsewhere", cwd);
+    const view = render(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![0].resolve(listOk(cwd, [existing])));
+    fireEvent.click(screen.getByLabelText("New shell tab"));
+    await act(async () => creates[0].resolve({ shell: created }));
+    view.rerender(drawer(client, cwd, false)); view.rerender(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![1].resolve(listOk(cwd, [existing, created])));
+    expect(screen.getByRole("tab", { name: /deleted-elsewhere/ })).toBeTruthy();
+
+    view.rerender(drawer(client, cwd, false)); view.rerender(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![2].resolve(listOk(cwd, [existing])));
+    expect(screen.queryByRole("tab", { name: /deleted-elsewhere/ })).toBeNull();
+    expect(screen.getByRole("tab", { name: /existing/, selected: true })).toBeTruthy();
+  });
+
+  it("a batched kill and stale create cannot restore the killed tab even if reconciliation fails", async () => {
+    const cwd = "/batched-shell-mutations";
+    const { client, lists, creates, kills } = makeClient();
+    const doomed = shell("doomed", cwd);
+    const view = render(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![0].resolve(listOk(cwd, [])));
+    await act(async () => creates[0].resolve({ shell: doomed }));
+    fireEvent.click(screen.getByLabelText("New shell tab")); // create will be stale after reopen
+    view.rerender(drawer(client, cwd, false)); view.rerender(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![1].reject(new Error("opening list failed")));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    await act(async () => {
+      kills[0].resolve({});
+      creates[1].resolve({ shell: shell("survivor", cwd) });
+    });
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+    await act(async () => lists.get(cwd)![2].reject(new Error("reconcile failed")));
+    expect(screen.getByRole("alert").textContent).toContain("reconcile failed");
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+    expect(screen.getByRole("tab", { name: /survivor/, selected: true })).toBeTruthy();
+
+    // The next instance has no local killed-ID set, so the shared cache
+    // must have forgotten the killed creation as well.
+    view.rerender(drawer(client, cwd, true, cwd));
+    await act(async () => lists.get(cwd)![3].reject(new Error("remount list failed")));
+    expect(screen.queryByRole("tab", { name: /doomed/ })).toBeNull();
+    expect(screen.getByRole("tab", { name: /survivor/, selected: true })).toBeTruthy();
+  });
+
+  it("keyed A→B→A remount retains a late creation when both returning A lists fail", async () => {
+    const a = "/keyed-creation-a", b = "/keyed-creation-b";
+    const { client, lists, creates } = makeClient();
+    const view = render(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![0].resolve(listOk(a, []))); // A auto-create pending
+    view.rerender(drawer(client, b, true, b));
+    await act(async () => lists.get(b)![0].resolve(listOk(b, [shell("only-in-b", b)])));
+    expect(screen.getByRole("tab", { name: /only-in-b/ })).toBeTruthy();
+
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![1].reject(new Error("opening list failed")));
+    expect(screen.getByRole("alert").textContent).toContain("opening list failed");
+    await act(async () => creates[0].resolve({ shell: shell("late-in-a", a) }));
+    await act(async () => lists.get(a)![2].reject(new Error("reconcile failed")));
+    expect(screen.getByRole("tab", { name: /late-in-a/, selected: true })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /only-in-b/ })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("reconcile failed");
+  });
+
+  it("an opening list cannot drop a creation recorded during its flight by the old drawer", async () => {
+    const cwd = "/keyed-creation-in-flight";
+    const { client, raw, lists, creates } = makeClient();
+    const view = render(drawer(client, cwd, true, "old"));
+    await act(async () => lists.get(cwd)![0].resolve(listOk(cwd, []))); // old drawer auto-creates
+    view.rerender(drawer(client, cwd, true, "new")); // opening list [1] pending
+    await act(async () => creates[0].resolve({ shell: shell("late", cwd) })); // starts list [2]
+    await act(async () => lists.get(cwd)![1].resolve(listOk(cwd, [])));
+    expect(raw.createShell).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("tab", { name: /late/, selected: true })).toBeTruthy();
+
+    // The reconciliation started after the create, so its omission is authoritative.
+    await act(async () => lists.get(cwd)![2].resolve(listOk(cwd, [])));
+    expect(screen.queryByRole("tab", { name: /late/ })).toBeNull();
   });
 
   it("confirmed stale manual creation survives failed reconciliation", async () => {
