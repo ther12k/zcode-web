@@ -107,6 +107,10 @@ export function ChatPanel({
   const modelLoadSeq = useRef(0);
   const [modeChoice, setModeChoice] = useState<{ key: string; mode: string } | null>(null);
   const modeChange = useRef(0);
+  // caps polling hands us a fresh modes array identity; the session-load
+  // effect must read modes through a ref or it reloads history every poll
+  const modesRef = useRef(modes);
+  modesRef.current = modes;
   const mode = modeChoice?.key === runKey && modes.includes(modeChoice.mode)
     ? modeChoice.mode : defaultPermissionMode(defaultMode, modes);
   const selectMode = useCallback((next: string) => {
@@ -386,13 +390,13 @@ export function ChatPanel({
         // Only the full load syncs permissions. Polls must not overwrite a
         // composer choice for the next send, even on the same session.
         if (modeChange.current !== modeChangeAtLoad) return;
-        const storedMode = sessionPermissionMode(d.session, modes);
+        const storedMode = sessionPermissionMode(d.session, modesRef.current);
         setModeChoice(storedMode ? { key: sessionId, mode: storedMode } : null);
       })
       .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });
     return () => { alive = false; };
-  }, [sessionId, client, onNotify, reloadKey, applySessionPage, modes]);
+  }, [sessionId, client, onNotify, reloadKey, applySessionPage]);
   // a session switch invalidates any recorded adoption — it belonged to the
   // previous conversation and must never attach a stream to another one
   useEffect(() => { pendingAdoptionRef.current = null; }, [sessionId]);
