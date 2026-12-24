@@ -13,3 +13,46 @@ export function defaultPermissionMode(preferred: string, modes: readonly string[
   if (preferred !== "yolo" && modes.includes(preferred)) return preferred;
   return modes.includes("plan") ? "plan" : modes.find((m) => m !== "yolo") ?? "plan";
 }
+
+// A choice the user made in this panel, keyed by draft key (new:<nonce>)
+// or session id. `dirty` = explicit user choice not yet confirmed by the
+// persisted session record; it must survive draft->session promotion and
+// must not be overwritten by a load whose stored mode is older/absent.
+export interface PermissionChoice { mode: string; dirty: boolean }
+export type PermissionChoices = Record<string, PermissionChoice>;
+
+export function choosePermission(choices: PermissionChoices, key: string, mode: string): PermissionChoices {
+  return { ...choices, [key]: { mode, dirty: true } };
+}
+
+// Draft promoted to a real session: carry the explicit choice over so
+// Full access selected before the first send is still selected after.
+// A dirty choice already made for the target session wins; a non-dirty
+// draft (default) never leaks into the session.
+export function promotePermissionChoice(choices: PermissionChoices, fromKey: string, toKey: string): PermissionChoices {
+  const draft = choices[fromKey];
+  if (!draft?.dirty || fromKey === toKey || choices[toKey]?.dirty) return choices;
+  const next = { ...choices, [toKey]: draft };
+  delete next[fromKey];
+  return next;
+}
+
+// Session load sync: stored mode confirms a dirty choice (clear dirty),
+// but a differing/absent stored mode never overwrites an explicit choice
+// (promotion race: DB record may not carry the mode yet). Without a dirty
+// choice the stored mode is authoritative, absent stored clears to default.
+export function syncPermissionChoice(choices: PermissionChoices, sessionId: string, storedMode: string | null): PermissionChoices {
+  const current = choices[sessionId];
+  if (current?.dirty) {
+    return storedMode === current.mode
+      ? { ...choices, [sessionId]: { mode: current.mode, dirty: false } }
+      : choices;
+  }
+  if (!storedMode) {
+    if (!current) return choices;
+    const next = { ...choices };
+    delete next[sessionId];
+    return next;
+  }
+  return { ...choices, [sessionId]: { mode: storedMode, dirty: false } };
+}

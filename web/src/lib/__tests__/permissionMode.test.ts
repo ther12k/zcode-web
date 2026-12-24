@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultPermissionMode, sessionPermissionMode } from "../permissionMode";
+import { choosePermission, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
 
 const session = { id: "sess_test", title: "test", directory: "/w", createdAt: 1, updatedAt: 2 };
 const lastModel = { providerId: "fake", modelId: "test", mode: "edit" };
@@ -23,5 +23,32 @@ describe("permission picker", () => {
     expect(defaultPermissionMode("yolo", ["yolo", "build"])).toBe("build");
     expect(defaultPermissionMode("yolo", ["yolo"])).toBe("plan");
     expect(defaultPermissionMode("build", modes)).toBe("build");
+  });
+
+  it("keeps Full access through draft-to-session promotion", () => {
+    let choices = choosePermission({}, "new:3", "yolo");
+    choices = promotePermissionChoice(choices, "new:3", "sess_created");
+    expect(choices).toEqual({ sess_created: { mode: "yolo", dirty: true } });
+    // a load whose DB record does not carry the mode yet must not drop it
+    expect(syncPermissionChoice(choices, "sess_created", null)).toEqual(choices);
+    expect(syncPermissionChoice(choices, "sess_created", "build")).toEqual(choices);
+    // stored record confirming the choice clears dirty
+    expect(syncPermissionChoice(choices, "sess_created", "yolo"))
+      .toEqual({ sess_created: { mode: "yolo", dirty: false } });
+  });
+
+  it("isolates choices per session and never promotes a default", () => {
+    let choices = choosePermission({}, "sess_a", "yolo");
+    choices = syncPermissionChoice(choices, "sess_b", "build");
+    expect(choices.sess_a).toEqual({ mode: "yolo", dirty: true });
+    expect(choices.sess_b).toEqual({ mode: "build", dirty: false });
+    // non-dirty draft choice does not leak into the created session
+    const synced = syncPermissionChoice({}, "new:4", "plan");
+    expect(promotePermissionChoice(synced, "new:4", "sess_c")).toEqual(synced);
+    // absent stored mode clears a non-dirty choice back to default
+    expect(syncPermissionChoice(choices, "sess_b", null).sess_b).toBeUndefined();
+    // dirty target choice wins over a promoted draft choice
+    const both = { "new:5": { mode: "yolo", dirty: true }, sess_d: { mode: "edit", dirty: true } };
+    expect(promotePermissionChoice(both, "new:5", "sess_d")).toEqual(both);
   });
 });

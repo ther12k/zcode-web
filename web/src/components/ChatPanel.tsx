@@ -20,7 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
-import { defaultPermissionMode, sessionPermissionMode } from "../lib/permissionMode";
+import { choosePermission, defaultPermissionMode, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -105,18 +105,19 @@ export function ChatPanel({
   const [recentModelRefs, setRecentModelRefs] = useState(() => loadPrefs().recentModels);
   const modelSearchInput = useRef<HTMLInputElement>(null);
   const modelLoadSeq = useRef(0);
-  const [modeChoice, setModeChoice] = useState<{ key: string; mode: string } | null>(null);
+  const [modeChoices, setModeChoices] = useState<PermissionChoices>({});
   const modeChange = useRef(0);
   // caps polling hands us a fresh modes array identity; the session-load
   // effect must read modes through a ref or it reloads history every poll
   const modesRef = useRef(modes);
   modesRef.current = modes;
-  const mode = modeChoice?.key === runKey && modes.includes(modeChoice.mode)
+  const modeChoice = modeChoices[runKey];
+  const mode = modeChoice && modes.includes(modeChoice.mode)
     ? modeChoice.mode : defaultPermissionMode(defaultMode, modes);
   const selectMode = useCallback((next: string) => {
     if (!modes.includes(next)) return;
     modeChange.current += 1;
-    setModeChoice({ key: runKey, mode: next });
+    setModeChoices((choices) => choosePermission(choices, runKey, next));
     if (next !== "yolo") savePrefs({ mode: next });
   }, [modes, runKey]);
   const [model, setModel] = useState("");
@@ -391,7 +392,7 @@ export function ChatPanel({
         // composer choice for the next send, even on the same session.
         if (modeChange.current !== modeChangeAtLoad) return;
         const storedMode = sessionPermissionMode(d.session, modesRef.current);
-        setModeChoice(storedMode ? { key: sessionId, mode: storedMode } : null);
+        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
       })
       .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });
@@ -586,6 +587,9 @@ export function ChatPanel({
     if (!sessionId && run.sessionId && run.phase !== "idle" && viewKeyRef.current === `new:${newChatNonce}`) {
       // keep anything typed since submit: the draft key flips with the URL
       if (input) saveDraft(`${cwd}::${run.sessionId}`, input);
+      // an explicit permission choice (e.g. Full access) made on the draft
+      // belongs to the session it created — promotion must not drop it
+      setModeChoices((choices) => promotePermissionChoice(choices, `new:${newChatNonce}`, run.sessionId!));
       onSessionCreated?.(run.sessionId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
