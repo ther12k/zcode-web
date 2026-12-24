@@ -133,7 +133,14 @@ export function isSessionNotFoundError(e) {
 // an explicit setMode before send, not a silent assumption.
 const KNOWN_MODES = new Set(["plan", "build", "edit", "yolo"]);
 export function actualModeFrom(result) {
+  // Real CLI (probed 2026-12-24): a fresh session created with mode yolo
+  // reports settings.permission.mode/settings.mode.current = "yolo" while
+  // projection.mode/session.mode still say "build" until the session
+  // materializes on first send/setMode-to-a-different-mode. Settings is
+  // the runtime truth; projection is a lagging view. Prefer settings.
   const candidates = [
+    result?.settings?.permission?.mode,
+    result?.settings?.mode?.current,
     result?.projection?.mode,
     result?.projection?.session?.mode,
     result?.session?.mode,

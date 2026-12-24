@@ -28,7 +28,7 @@ process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-b
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
 
 const { JobManager, config, retryTargetDirectory } = await import("../server/zcode.js");
-const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError } = await import("../server/agent-host.mjs");
+const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError, actualModeFrom } = await import("../server/agent-host.mjs");
 const { ProtocolClient } = await import("../server/protocol-client.mjs");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -91,6 +91,20 @@ test("translateLegacyProviders maps kinds, models, defaults, and reasoning", () 
   assert.deepEqual(doc.config.defaultModelSelection, { providerId: "mockprov", modelId: "m1" });
   assert.equal(skipped.length, 1);
   assert.match(skipped[0], /weird/);
+});
+
+test("actualModeFrom prefers real-CLI settings over lagging projection", () => {
+  // probed real CLI: fresh yolo create reports settings yolo, projection build
+  assert.equal(actualModeFrom({
+    settings: { permission: { mode: "yolo" }, mode: { current: "yolo" } },
+    projection: { mode: "build", sessionId: "unknown" },
+    session: { mode: "build" },
+  }), "yolo");
+  assert.equal(actualModeFrom({ settings: { mode: { current: "edit" } }, projection: { mode: "build" } }), "edit");
+  assert.equal(actualModeFrom({ projection: { mode: "plan" }, session: { mode: "build" } }), "plan");
+  assert.equal(actualModeFrom({ settings: { permission: { mode: "guarded" } }, session: { mode: "build" } }), "build");
+  assert.equal(actualModeFrom({}), null);
+  assert.equal(actualModeFrom(null), null);
 });
 
 test("resolveBuiltinProviderPath honors the env override", () => {
