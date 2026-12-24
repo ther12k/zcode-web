@@ -1,11 +1,16 @@
 import type { SessionInfo } from "../api/client";
 
 export function sessionPermissionMode(session: SessionInfo, modes: readonly string[]) {
-  for (const value of [session.permissionMode, session.mode, session.lastModel?.mode]) {
-    const mode = value === "full-access" || value === "allow-all" ? "yolo" : value === "ask" ? "build" : value;
-    if (mode && modes.includes(mode)) return mode;
-  }
-  return null;
+  const canon = (value: string | null | undefined) =>
+    value === "full-access" || value === "allow-all" ? "yolo" : value === "ask" ? "build" : value;
+  // permissionMode/mode are the session's CURRENT record: if present but not
+  // advertised, never fall back to historical lastModel mode — that could
+  // resurrect a more permissive mode (e.g. current build unadvertised,
+  // lastModel yolo) and switch the session to Full access unselected.
+  const current = canon(session.permissionMode ?? session.mode);
+  if (current) return modes.includes(current) ? current : null;
+  const historical = canon(session.lastModel?.mode);
+  return historical && modes.includes(historical) ? historical : null;
 }
 
 // Full access is a session choice, not a default inherited by other chats.
@@ -18,11 +23,11 @@ export function defaultPermissionMode(preferred: string, modes: readonly string[
 // or session id. `dirty` = explicit user choice not yet confirmed by the
 // persisted session record; it must survive draft->session promotion and
 // must not be overwritten by a load whose stored mode is older/absent.
-export interface PermissionChoice { mode: string; dirty: boolean }
+export interface PermissionChoice { mode: string; dirty: boolean; rev?: number }
 export type PermissionChoices = Record<string, PermissionChoice>;
 
-export function choosePermission(choices: PermissionChoices, key: string, mode: string): PermissionChoices {
-  return { ...choices, [key]: { mode, dirty: true } };
+export function choosePermission(choices: PermissionChoices, key: string, mode: string, rev?: number): PermissionChoices {
+  return { ...choices, [key]: { mode, dirty: true, rev } };
 }
 
 // Draft promoted to a real session: carry the explicit choice over so
@@ -45,7 +50,7 @@ export function syncPermissionChoice(choices: PermissionChoices, sessionId: stri
   const current = choices[sessionId];
   if (current?.dirty) {
     return storedMode === current.mode
-      ? { ...choices, [sessionId]: { mode: current.mode, dirty: false } }
+      ? { ...choices, [sessionId]: { mode: current.mode, dirty: false, rev: current.rev } }
       : choices;
   }
   if (!storedMode) {
@@ -61,10 +66,14 @@ export function syncPermissionChoice(choices: PermissionChoices, sessionId: stri
 // carries it, so the choice stops being dirty: a later external switch
 // (another client) followed by a reload must win over our stale pick.
 // A newer local selection of a different mode stays dirty.
-export function confirmPermissionChoice(choices: PermissionChoices, key: string, mode: string): PermissionChoices {
+export function confirmPermissionChoice(choices: PermissionChoices, key: string, mode: string, rev?: number): PermissionChoices {
   const current = choices[key];
   if (!current?.dirty || current.mode !== mode) return choices;
-  return { ...choices, [key]: { mode, dirty: false } };
+  // Only the exact selection revision that was submitted may be confirmed:
+  // an older turn's delayed success must not clear a newer explicit choice
+  // of the same mode made after an external switch.
+  if (rev !== undefined && current.rev !== rev) return choices;
+  return { ...choices, [key]: { mode, dirty: false, rev: current.rev } };
 }
 
 // A session load may only sync the picker if no permission-relevant event

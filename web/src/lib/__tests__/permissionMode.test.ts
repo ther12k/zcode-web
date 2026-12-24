@@ -108,4 +108,23 @@ describe("permission picker", () => {
     expect(permissionSyncDecision(1, 2, 0, 1, 0)).toBe("abort");
     expect(permissionSyncDecision(1, 1, 0, 4, 3)).toBe("abort");
   });
+
+  it("unavailable current mode never falls back to historical Full access", () => {
+    const detail = { ...session, permissionMode: "build", mode: "build", lastModel: { ...lastModel, mode: "yolo" } };
+    expect(sessionPermissionMode(detail, ["plan", "yolo"])).toBeNull();
+    expect(sessionPermissionMode({ ...session, mode: null, lastModel: { ...lastModel, mode: "yolo" } }, modes)).toBe("yolo");
+  });
+
+  it("older success cannot confirm a newer same-mode selection", () => {
+    // submit Full at rev1; external Ask; user reselects Full at rev2;
+    // delayed rev1 success arrives: dirty rev2 choice must survive, and a
+    // load syncing stored Ask must not replace it
+    let choices = choosePermission({}, "sess_a", "yolo", 1);
+    choices = choosePermission(choices, "sess_a", "yolo", 2);
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo", 1);
+    expect(choices.sess_a).toEqual({ mode: "yolo", dirty: true, rev: 2 });
+    expect(syncPermissionChoice(choices, "sess_a", "build")).toEqual(choices);
+    // the rev2 submission's own success does confirm it
+    expect(confirmPermissionChoice(choices, "sess_a", "yolo", 2).sess_a.dirty).toBe(false);
+  });
 });

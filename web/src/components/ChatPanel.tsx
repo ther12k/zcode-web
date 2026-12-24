@@ -112,6 +112,9 @@ export function ChatPanel({
   // is viewed again, before that view's session load syncs the picker
   const modeConfirmSeq = useRef(0);
   const confirmedModeRequests = useRef(new Set<string>());
+  const submittedModeRev = useRef(new Map<string, number>());
+  const modeChoicesRef = useRef<PermissionChoices>({});
+  modeChoicesRef.current = modeChoices;
   // caps polling hands us a fresh modes array identity; the session-load
   // effect must read modes through a ref or it reloads history every poll
   const modesRef = useRef(modes);
@@ -122,7 +125,7 @@ export function ChatPanel({
   const selectMode = useCallback((next: string) => {
     if (!modes.includes(next)) return;
     modeChange.current += 1;
-    setModeChoices((choices) => choosePermission(choices, runKey, next));
+    setModeChoices((choices) => choosePermission(choices, runKey, next, modeChange.current));
     if (next !== "yolo") savePrefs({ mode: next });
   }, [modes, runKey]);
   const [model, setModel] = useState("");
@@ -386,8 +389,10 @@ export function ChatPanel({
     if (!submitted || submitted.requestId !== run.requestId) return;
     confirmedModeRequests.current.add(run.requestId);
     modeConfirmSeq.current += 1;
+    const submittedRev = submittedModeRev.current.get(run.requestId);
+    submittedModeRev.current.delete(run.requestId);
     setModeChoices((choices) => confirmPermissionChoice(
-      promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode));
+      promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode, submittedRev));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, run.phase, run.jobId, run.requestId, run.sessionId]);
   // initial load — full replace only when the session (or an explicit
@@ -1124,6 +1129,12 @@ export function ChatPanel({
   // the live composer, and acceptance may only clear the draft revision that
   // was actually submitted (mayClearDraft).
   const submitWith = useCallback((sub: Submission, opts: { clearDraft: boolean; submitView: string }) => {
+    // bind this submission to the exact selection revision it carries, so
+    // its delayed success cannot confirm a newer same-mode selection
+    const choice = modeChoicesRef.current[opts.submitView] ?? (sub.sessionId ? modeChoicesRef.current[sub.sessionId] : undefined);
+    if (choice?.dirty && choice.mode === sub.mode && choice.rev !== undefined) {
+      submittedModeRev.current.set(sub.requestId, choice.rev);
+    }
     void runs.submitRun(`${cwd}::${opts.submitView}`, sub, client, {
       onAccepted: (accepted, acceptedSub) => {
         if (opts.clearDraft && mayClearDraft({ draftKey, revision: draftRevRef.current }, acceptedSub)) {
