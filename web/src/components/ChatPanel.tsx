@@ -128,6 +128,13 @@ export function ChatPanel({
     setModeChoices((choices) => choosePermission(choices, runKey, next, modeChange.current));
     if (next !== "yolo") savePrefs({ mode: next });
   }, [modes, runKey]);
+  // revision of the dirty choice the composer currently carries, bound into
+  // the immutable submission snapshot at creation (queue/steer dispatch later
+  // must never rebind to a newer selection)
+  const currentModeRev = useCallback(() => {
+    const choice = modeChoicesRef.current[runKey];
+    return choice?.dirty && choice.mode === mode ? choice.rev : undefined;
+  }, [runKey, mode]);
   const [model, setModel] = useState("");
   const [menu, setMenu] = useState<"mode" | "model" | "project" | "view" | "reasoning" | null>(null);
   // per-turn action menu ("…" byline control) — keyed by turn id
@@ -1115,7 +1122,7 @@ export function ChatPanel({
     const sub = snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
     setQueuedSubmissions((q) => [...q, { ...sub, queuedAt: Date.now() }]);
@@ -1124,7 +1131,7 @@ export function ChatPanel({
     touchDraft();
     saveDraft(draftKey, "");
     return true;
-  }, [input, attachments, uploading, providerLive, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft]);
+  }, [input, attachments, uploading, providerLive, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, currentModeRev]);
 
   // ZWUI-050: the manager owns the POST, the stream and the poll; this panel
   // only supplies view concerns. Submissions are immutable snapshots built
@@ -1132,12 +1139,9 @@ export function ChatPanel({
   // the live composer, and acceptance may only clear the draft revision that
   // was actually submitted (mayClearDraft).
   const submitWith = useCallback((sub: Submission, opts: { clearDraft: boolean; submitView: string }) => {
-    // bind this submission to the exact selection revision it carries, so
-    // its delayed success cannot confirm a newer same-mode selection
-    const choice = modeChoicesRef.current[opts.submitView] ?? (sub.sessionId ? modeChoicesRef.current[sub.sessionId] : undefined);
-    if (choice?.dirty && choice.mode === sub.mode && choice.rev !== undefined) {
-      submittedModeRev.current.set(sub.requestId, choice.rev);
-    }
+    // the selection revision was bound immutably at snapshot creation;
+    // dispatch/retry must never rebind it to a newer selection
+    if (sub.modeRev !== undefined) submittedModeRev.current.set(sub.requestId, sub.modeRev);
     void runs.submitRun(`${cwd}::${opts.submitView}`, sub, client, {
       onAccepted: (accepted, acceptedSub) => {
         if (opts.clearDraft && mayClearDraft({ draftKey, revision: draftRevRef.current }, acceptedSub)) {
@@ -1198,13 +1202,13 @@ export function ChatPanel({
     const sub = snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
     setSteerPending(sub);
     setInput(""); setAttachments([]); touchDraft(); saveDraft(draftKey, "");
     stopRun();
-  }, [input, attachments, uploading, providerLive, busy, run.jobId, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, stopRun]);
+  }, [input, attachments, uploading, providerLive, busy, run.jobId, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, stopRun, currentModeRev]);
 
   const steerSettling = useRef(false);
   useEffect(() => {
@@ -1233,10 +1237,10 @@ export function ChatPanel({
     submitWith(snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID()), { clearDraft: true, submitView: runKey });
-  }, [guard, busy, queueCurrentDraft, input, attachments, draftKey, cwd, sessionId, mode, model, effectiveReasoningLevel, runKey, submitWith]);
+  }, [guard, busy, queueCurrentDraft, input, attachments, draftKey, cwd, sessionId, mode, model, effectiveReasoningLevel, runKey, submitWith, currentModeRev]);
 
   // ambiguous delivery: the POST threw, so the server may have already
   // accepted the request. Reuse the SAME request id and exact payload — the
@@ -1267,9 +1271,9 @@ export function ChatPanel({
     submitWith(snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, attachments: [],
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(), attachments: [],
     }, randomUUID()), { clearDraft: false, submitView: runKey });
-  }, [guard, draftKey, cwd, sessionId, mode, model, runKey, submitWith, effectiveReasoningLevel]);
+  }, [guard, draftKey, cwd, sessionId, mode, model, runKey, submitWith, effectiveReasoningLevel, currentModeRev]);
 
   // "Edit and resend" loads a historical prompt into the composer — an
   // explicit replace of the draft, surfaced to the user when one existed

@@ -45,6 +45,14 @@ describe("submission snapshots", () => {
     expect(accepted.attachments).toHaveLength(1);
   });
 
+  it("binds permission revision at snapshot creation for queued dispatch", () => {
+    // queued while busy at rev1; user later reselects same mode rev3;
+    // the queued snapshot must still carry rev1 at flush/retry time
+    const queued = snapshotSubmission({ ...draft(), mode: "yolo", modeRev: 1 }, "request-q");
+    expect(queued.modeRev).toBe(1);
+    expect(Object.isFrozen(queued)).toBe(true);
+  });
+
   it("rejects empty request ids, bad revisions and unuploaded attachments", () => {
     expect(() => snapshotSubmission(draft(), " ")).toThrow(/request identity/i);
     expect(() => snapshotSubmission({ ...draft(), revision: -1 }, "r")).toThrow(/revision/i);
