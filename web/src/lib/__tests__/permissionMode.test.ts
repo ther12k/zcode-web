@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncAllowed, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice } from "../permissionMode";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncAllowed, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, permissionSyncDecision } from "../permissionMode";
 
 const session = { id: "sess_test", title: "test", directory: "/w", createdAt: 1, updatedAt: 2 };
 const lastModel = { providerId: "fake", modelId: "test", mode: "edit" };
