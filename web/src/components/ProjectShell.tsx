@@ -245,6 +245,31 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   // bumped on every successful mutation; a list snapshot requested before
   // a mutation is stale even in the same generation and must be refetched
   const mutationSeq = useRef(0);
+  // confirmed creations whose generation ended before they could be
+  // installed: retained per project so a failed list/reconciliation
+  // cannot make a shell that exists server-side disappear from the UI
+  const knownCreations = useRef<Map<string, ProjectShellInfo[]>>(new Map());
+  const recordKnownCreation = (forCwd: string, created: ProjectShellInfo) => {
+    if (killedIds.current.has(created.id)) return;
+    const known = knownCreations.current.get(forCwd) ?? [];
+    if (!known.some((sh) => sh.id === created.id)) knownCreations.current.set(forCwd, [...known, created]);
+  };
+  // Install retained confirmed creations for the project being shown and
+  // keep the selection in sync with what is visible: the fallback tab
+  // (visibleShells[0]) must also be activeIdRef, or restart of that tab
+  // would skip the fresh terminal remount. A valid explicit selection
+  // for this project is preserved.
+  const applyKnownCreations = useCallback((forCwd: string) => {
+    if (cwdRef.current !== forCwd) return;
+    const known = (knownCreations.current.get(forCwd) ?? []).filter((sh) => !killedIds.current.has(sh.id));
+    if (!known.length) return;
+    const cur = snapshotRef.current;
+    const base = cur?.cwd === forCwd ? cur.shells : [];
+    let shells = base;
+    for (const created of known) shells = mergeCreatedShell(shells, forCwd, forCwd, created);
+    setSnapshot({ cwd: forCwd, shells });
+    if (!shells.some((sh) => sh.id === activeIdRef.current)) selectShell(shells[0].id);
+  }, []);
 
   const refresh = useCallback(async (forCwd: string, generation: number) => {
     const myListSeq = ++listSeq.current;
@@ -255,7 +280,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return r;
       if (mutationSeq.current !== seqAtRequest) continue; // superseded snapshot: refetch
       if (myListSeq < listSuccessSeq.current) return { ...r, __staleList: true } as typeof r; // older success cannot overwrite newer
-      setSnapshot({ cwd: forCwd, shells: r.shells.filter((sh) => !killedIds.current.has(sh.id)) });
+      // a lagging list must not drop a confirmed creation it predates;
+      // locally killed shells stay filtered out
+      const listed = r.shells.filter((sh) => !killedIds.current.has(sh.id));
+      const retained = (knownCreations.current.get(forCwd) ?? [])
+        .filter((sh) => !killedIds.current.has(sh.id) && !listed.some((s) => s.id === sh.id));
+      const shells = [...listed, ...retained];
+      setSnapshot({ cwd: forCwd, shells });
+      if (shells.length && !shells.some((sh) => sh.id === activeIdRef.current)) selectShell(shells[0].id);
       setCapability(r.capability);
       listSuccessSeq.current = Math.max(listSuccessSeq.current, myListSeq);
       setError(null); // authoritative success clears obsolete list failure
@@ -318,12 +350,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           }
           mutationSeq.current++;
           if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-            if (!killedIds.current.has(created.shell.id)) setSnapshot((cur) => (cur?.cwd === forCwd
-              ? { cwd: forCwd, shells: mergeCreatedShell(cur.shells, cur.cwd, forCwd, created.shell) } : cur));
-            reconcileStaleMutation(forCwd);
+            recordKnownCreation(forCwd, created.shell);
+            applyKnownCreations(forCwd);
+            reconcileStaleMutation(forCwd, () => applyKnownCreations(forCwd));
             return;
           }
           if (!killedIds.current.has(created.shell.id)) {
+            recordKnownCreation(forCwd, created.shell);
             setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
             const cur = snapshotRef.current;
             const validSelection = cur?.cwd === forCwd && cur.shells.some((sh) => sh.id === activeIdRef.current);
@@ -333,13 +366,14 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       } catch (e) {
         if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)
           && ((e as { __listSeq?: number }).__listSeq ?? Infinity) >= listSuccessSeq.current) {
+          applyKnownCreations(forCwd); // confirmed creation survives a failed opening list
           setErrorCwd(forCwd);
           setError(e instanceof Error ? e.message : "shell unavailable");
         }
       }
     })();
     return () => { loadGeneration.current++; };
-  }, [open, cwd, client, refresh, reconcileStaleMutation]);
+  }, [open, cwd, client, refresh, reconcileStaleMutation, applyKnownCreations]);
 
   if (!open) return null;
   const currentProject = snapshot?.cwd === cwd;
@@ -353,12 +387,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       const created = await client.createShell(forCwd);
       mutationSeq.current++;
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
-        if (!killedIds.current.has(created.shell.id)) setSnapshot((cur) => (cur?.cwd === forCwd
-          ? { cwd: forCwd, shells: mergeCreatedShell(cur.shells, cur.cwd, forCwd, created.shell) } : cur));
-        reconcileStaleMutation(forCwd);
+        recordKnownCreation(forCwd, created.shell);
+        applyKnownCreations(forCwd);
+        reconcileStaleMutation(forCwd, () => applyKnownCreations(forCwd));
         return;
       }
       if (!killedIds.current.has(created.shell.id)) {
+        recordKnownCreation(forCwd, created.shell);
         setSnapshot((cur) => ({ cwd: forCwd, shells: mergeCreatedShell(cur?.shells ?? [], cur?.cwd ?? null, forCwd, created.shell) }));
         selectShell(created.shell.id);
       }

@@ -475,6 +475,40 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(raw.shellTicket.mock.calls.length).toBeGreaterThan(tickets);
   });
 
+  it("hide/reopen stale auto-create + failed reconciliation keeps selection in sync; restart remounts", async () => {
+    const { client, raw, lists, creates, restarts } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // auto-create pending
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // still empty, auto suppressed
+    await act(async () => creates[0].resolve({ shell: shell("auto1", "/a") })); // stale success -> reconcile
+    await act(async () => lists.get("/a")![2].reject(new Error("net down"))); // reconciliation fails
+    expect(screen.getByRole("tab", { name: /auto1/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toContain("net down");
+    const tickets = raw.shellTicket.mock.calls.length;
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    await act(async () => restarts[0].resolve({ shell: shell("auto1", "/a") }));
+    // visible selection must be activeIdRef too, or restart skips remount
+    expect(raw.shellTicket.mock.calls.length).toBeGreaterThan(tickets);
+  });
+
+  it("A→B→A both A lists fail: confirmed A auto-creation is retained", async () => {
+    const { client, lists, creates } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", []))); // A auto-create pending
+    view.rerender(drawer(client, "/b"));
+    await act(async () => lists.get("/b")![0].resolve(listOk("/b", [shell("b1", "/b")]))); // B snapshot retained
+    expect(screen.getByText(/b1/)).toBeTruthy();
+    view.rerender(drawer(client, "/a")); // back to A, opening list pending
+    await act(async () => lists.get("/a")![1].reject(new Error("a list down"))); // first A list fails
+    await act(async () => creates[0].resolve({ shell: shell("autoA", "/a") })); // stale confirmed creation
+    await act(async () => lists.get("/a")![2].reject(new Error("reconcile down"))); // reconciliation fails too
+    expect(screen.getByRole("tab", { name: /autoA/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByText(/b1/)).toBeNull();
+  });
+
   it("confirmed stale manual creation survives failed reconciliation", async () => {
     const { client, lists, creates } = makeClient();
     const view = render(drawer(client, "/a"));
