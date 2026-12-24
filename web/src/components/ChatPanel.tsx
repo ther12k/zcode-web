@@ -422,7 +422,10 @@ export function ChatPanel({
       const decision = permissionSyncDecision(changeAtLoad, modeChange.current, confirmAtLoad, modeConfirmSeq.current, attempt);
       if (decision === "sync") {
         const storedMode = sessionPermissionMode(d.session, modesRef.current);
-        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
+        const activeRun = runs.getRun(`${cwd}::${sessionId}`);
+        const pendingMode = ["submitting", "queued", "running"].includes(activeRun.phase)
+          ? runs.lastSubmission(`${cwd}::${sessionId}`)?.mode ?? null : null;
+        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode, pendingMode));
         return;
       }
       if (decision === "abort") return;

@@ -46,9 +46,17 @@ export function promotePermissionChoice(choices: PermissionChoices, fromKey: str
 // but a differing/absent stored mode never overwrites an explicit choice
 // (promotion race: DB record may not carry the mode yet). Without a dirty
 // choice the stored mode is authoritative, absent stored clears to default.
-export function syncPermissionChoice(choices: PermissionChoices, sessionId: string, storedMode: string | null): PermissionChoices {
+export function syncPermissionChoice(
+  choices: PermissionChoices, sessionId: string, storedMode: string | null,
+  pendingMode?: string | null,
+): PermissionChoices {
   const current = choices[sessionId];
   if (current?.dirty) {
+    // Stored matching the choice does not confirm it while an older
+    // submission in a different mode is still pending: that send may yet
+    // switch the persisted record, and clearing dirty here would let the
+    // next load adopt its mode over the user's latest explicit selection.
+    if (pendingMode && pendingMode !== current.mode) return choices;
     return storedMode === current.mode
       ? { ...choices, [sessionId]: { mode: current.mode, dirty: false, rev: current.rev } }
       : choices;

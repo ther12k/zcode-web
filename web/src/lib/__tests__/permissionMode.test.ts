@@ -136,4 +136,18 @@ describe("permission picker", () => {
     expect(choices.sess_a).toEqual({ mode: "build", dirty: true, rev: 2 });
     expect(syncPermissionChoice(choices, "sess_a", "yolo")).toEqual(choices);
   });
+
+  it("reload cannot clear newer choice while older different-mode send pending", () => {
+    // persisted Build; submit Full (pending, delayed); select Build rev2;
+    // switch away/back: GET stored Build must not clear dirty while the
+    // Full submission is pending; after it succeeds (rev mismatch, no
+    // confirm) revisit stored Full still cannot replace dirty Build
+    let choices = choosePermission({}, "sess_a", "build", 2);
+    choices = syncPermissionChoice(choices, "sess_a", "build", "yolo");
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: true, rev: 2 });
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo", 1);
+    expect(syncPermissionChoice(choices, "sess_a", "yolo")).toEqual(choices);
+    // no pending submission: stored match confirms as before
+    expect(syncPermissionChoice(choices, "sess_a", "build", null).sess_a.dirty).toBe(false);
+  });
 });
