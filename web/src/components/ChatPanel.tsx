@@ -107,6 +107,11 @@ export function ChatPanel({
   const modelLoadSeq = useRef(0);
   const [modeChoices, setModeChoices] = useState<PermissionChoices>({});
   const modeChange = useRef(0);
+  // send-success confirmations, by request identity: a run that succeeded
+  // offscreen (user viewing another session) is confirmed when its session
+  // is viewed again, before that view's session load syncs the picker
+  const modeConfirmSeq = useRef(0);
+  const confirmedModeRequests = useRef(new Set<string>());
   // caps polling hands us a fresh modes array identity; the session-load
   // effect must read modes through a ref or it reloads history every poll
   const modesRef = useRef(modes);
@@ -369,6 +374,22 @@ export function ChatPanel({
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
+  // Confirm a succeeded send's submitted mode as persisted. Declared before
+  // the session-load effect so returning to a session whose run succeeded
+  // offscreen confirms first, then the load syncs the stored record (an
+  // external switch since then wins). Keyed by request identity, not phase
+  // alone: phase may already be "succeeded" on both sessions switched between.
+  useEffect(() => {
+    if (run.phase !== "succeeded" || !run.sessionId || !run.requestId) return;
+    if (confirmedModeRequests.current.has(run.requestId)) return;
+    const submitted = runs.lastSubmission(`${cwd}::${run.sessionId}`) ?? runs.lastSubmission(`${cwd}::${runKey}`);
+    if (!submitted || submitted.requestId !== run.requestId) return;
+    confirmedModeRequests.current.add(run.requestId);
+    modeConfirmSeq.current += 1;
+    setModeChoices((choices) => confirmPermissionChoice(
+      promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, run.phase, run.jobId, run.requestId, run.sessionId]);
   // initial load — full replace only when the session (or an explicit
   // re-select reload) changes
   useEffect(() => {
@@ -384,13 +405,14 @@ export function ChatPanel({
     setHistory({ turns: [], total: 0, hasMore: false });
     setHistoryLoading(true);
     const modeChangeAtLoad = modeChange.current;
+    const modeConfirmAtLoad = modeConfirmSeq.current;
     void client.session(sessionId, HISTORY_PAGE, 0)
       .then((d) => {
         if (!alive || activeSessionRef.current !== sessionId || (d.session?.id && d.session.id !== sessionId)) return;
         applySessionPage(d);
         // Only the full load syncs permissions. Polls must not overwrite a
         // composer choice for the next send, even on the same session.
-        if (!permissionSyncAllowed(modeChangeAtLoad, modeChange.current)) return;
+        if (!permissionSyncAllowed(modeChangeAtLoad, modeChange.current, modeConfirmAtLoad, modeConfirmSeq.current)) return;
         const storedMode = sessionPermissionMode(d.session, modesRef.current);
         setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode));
       })
@@ -598,18 +620,6 @@ export function ChatPanel({
   // after the first envelope, so the creation-time refresh can miss it
   useEffect(() => {
     if (run.sessionId && isTerminal(run.phase)) onSessionCreated?.(run.sessionId);
-    // a successful send persisted the submitted mode in the session record:
-    // confirm the dirty choice so a later external switch + reload wins
-    if (run.phase === "succeeded" && run.sessionId) {
-      const submitted = runs.lastSubmission(`${cwd}::${run.sessionId}`) ?? runs.lastSubmission(`${cwd}::${runKey}`);
-      if (submitted) {
-        // invalidate session loads still in flight: their stored mode may
-        // predate this send's switch and must not restore the old mode
-        modeChange.current += 1;
-        setModeChoices((choices) => confirmPermissionChoice(
-        promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode));
-      }
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run.phase]);
   // stick to the newest message while streaming, like the desktop — unless

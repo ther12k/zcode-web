@@ -79,4 +79,19 @@ describe("permission picker", () => {
     // a load started after the confirm syncs normally (external switch wins)
     expect(permissionSyncAllowed(2, 2)).toBe(true);
   });
+
+  it("offscreen success confirmed on return lets external Ask win", () => {
+    // A: choose Full, submit, switch to B before A succeeds; A succeeds
+    // offscreen; external client switches A to Ask; return to A: confirm
+    // (by request identity, before load) clears dirty, load captures the
+    // post-confirm sequence, stored Ask syncs
+    let choices = choosePermission({}, "sess_a", "yolo");
+    choices = confirmPermissionChoice(choices, "sess_a", "yolo");
+    const confirmSeqAtLoad = 1; // load issued after confirm effect
+    expect(permissionSyncAllowed(1, 1, confirmSeqAtLoad, 1)).toBe(true);
+    choices = syncPermissionChoice(choices, "sess_a", "build");
+    expect(choices.sess_a).toEqual({ mode: "build", dirty: false });
+    // but a load issued before the confirm (stale stored yolo) is blocked
+    expect(permissionSyncAllowed(1, 1, 0, 1)).toBe(false);
+  });
 });

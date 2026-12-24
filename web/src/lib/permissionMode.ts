@@ -73,6 +73,9 @@ export function confirmPermissionChoice(choices: PermissionChoices, key: string,
 // that captured yolo before a Build send switched the session, arriving
 // after success cleared the Build choice's dirty flag, would silently
 // restore Full access.
-export function permissionSyncAllowed(changeAtLoad: number, currentChange: number): boolean {
-  return changeAtLoad === currentChange;
+export function permissionSyncAllowed(
+  changeAtLoad: number, currentChange: number,
+  confirmAtLoad = 0, currentConfirm = 0,
+): boolean {
+  return changeAtLoad === currentChange && confirmAtLoad === currentConfirm;
 }
