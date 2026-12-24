@@ -385,7 +385,7 @@ export function ChatPanel({
     const modeChangeAtLoad = modeChange.current;
     void client.session(sessionId, HISTORY_PAGE, 0)
       .then((d) => {
-        if (!alive || activeSessionRef.current !== sessionId || d.session?.id !== sessionId) return;
+        if (!alive || activeSessionRef.current !== sessionId || (d.session?.id && d.session.id !== sessionId)) return;
         applySessionPage(d);
         // Only the full load syncs permissions. Polls must not overwrite a
         // composer choice for the next send, even on the same session.
