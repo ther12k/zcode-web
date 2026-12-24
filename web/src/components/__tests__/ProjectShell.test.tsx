@@ -684,6 +684,74 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(resurfacedBeforeRemount).toBeNull();
   });
 
+  it("a restart pending across keyed A→B→A refreshes the returning exited tab and stream", async () => {
+    const a = "/a", b = "/b";
+    const { client, raw, lists, restarts } = makeClient();
+    const exited = { ...shell("a1", a), status: "exited" as const, pid: null, exitCode: 1 };
+    const restarted = { ...shell("a1", a), pid: 222 };
+    const view = render(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![0].resolve(listOk(a, [exited])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+
+    view.rerender(drawer(client, b, true, b));
+    view.rerender(drawer(client, a, true, a));
+    await act(async () => lists.get(a)![1].resolve(listOk(a, [exited])));
+    expect(screen.getByRole("tab", { name: /a1.*exited/, selected: true })).toBeTruthy();
+    const ticketsBefore = raw.shellTicket.mock.calls.length;
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    await act(async () => restarts[0].resolve({ shell: restarted }));
+
+    expect(screen.getByRole("tab", { name: /a1/, selected: true }).getAttribute("title")).toContain("running · pid 222");
+    expect(raw.shellTicket).toHaveBeenCalledTimes(ticketsBefore + 1);
+    expect(raw.shellTicket).toHaveBeenLastCalledWith("a1");
+    expect(raw.restartShell).toHaveBeenCalledExactlyOnceWith("a1");
+    expect(lists.get(a)).toHaveLength(3);
+    await act(async () => lists.get(a)![2].resolve(listOk(a, [restarted])));
+  });
+
+  it("reopening after an auto-created shell is idle-reaped auto-creates a replacement", async () => {
+    const cwd = "/a";
+    const { client, raw, lists, creates } = makeClient();
+    const view = render(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![0].resolve(listOk(cwd, [])));
+    const first = shell("first-auto", cwd);
+    await act(async () => creates[0].resolve({ shell: first }));
+    view.rerender(drawer(client, cwd, false));
+    view.rerender(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![1].resolve(listOk(cwd, [first])));
+    expect(raw.createShell).toHaveBeenCalledExactlyOnceWith(cwd);
+
+    view.rerender(drawer(client, cwd, false));
+    view.rerender(drawer(client, cwd));
+    await act(async () => lists.get(cwd)![2].resolve(listOk(cwd, []))); // server reaped first
+    expect(raw.createShell).toHaveBeenCalledTimes(2);
+    expect(raw.createShell).toHaveBeenLastCalledWith(cwd);
+    await act(async () => creates[1].resolve({ shell: shell("replacement", cwd) }));
+    expect(screen.getByRole("tab", { name: /replacement/, selected: true })).toBeTruthy();
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+  });
+
+  it("an empty opening list does not auto-create while a manual create is pending across remount", async () => {
+    const cwd = "/a";
+    const { client, raw, lists, creates } = makeClient();
+    const view = render(drawer(client, cwd, true, "old"));
+    fireEvent.click(screen.getByLabelText("New shell tab"));
+    view.rerender(drawer(client, cwd, true, "new"));
+    await act(async () => {
+      lists.get(cwd)![0].resolve(listOk(cwd, []));
+      lists.get(cwd)![1].resolve(listOk(cwd, []));
+    });
+    expect(raw.createShell).toHaveBeenCalledExactlyOnceWith(cwd);
+
+    const manual = shell("manual", cwd);
+    await act(async () => creates[0].resolve({ shell: manual }));
+    await act(async () => lists.get(cwd)![2].resolve(listOk(cwd, [manual])));
+    expect(screen.getByRole("tab", { name: /manual/, selected: true })).toBeTruthy();
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+  });
+
   it("confirmed stale manual creation survives failed reconciliation", async () => {
     const { client, lists, creates } = makeClient();
     const view = render(drawer(client, "/a"));

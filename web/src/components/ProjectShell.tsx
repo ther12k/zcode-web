@@ -43,14 +43,17 @@ const MOBILE_KEYS: { label: string; data: string; title: string }[] = [
 // Requests can outlive a cwd-keyed drawer. Keep their fences and the
 // current drawer's listeners together, scoped to the API client and cwd.
 type RetainedCreation = { shell: ProjectShellInfo; seq: number };
-type StaleMutation = { kind: "create" } | { kind: "kill"; id: string };
+type StaleMutation = { kind: "create" } | { kind: "kill"; id: string } | { kind: "restart"; shell: ProjectShellInfo };
 type ProjectShellFences = {
-  autoCreateAttempted: boolean;
+  pendingCreates: number;
   pendingCloses: number;
+  pendingRestartIds: Set<string>;
   // A confirmed explicit close keeps auto-create suppressed after pendingCloses drains.
   killedIds: Set<string>;
   retainedCreations: RetainedCreation[];
   creationSeq: number;
+  // Fence in-flight lists even when a mutation belongs to a different drawer instance.
+  mutationSeq: number;
   listeners: Set<(mutation: StaleMutation) => void>;
 };
 const fencesByClient = new WeakMap<ApiClient, Map<string, ProjectShellFences>>();
@@ -60,8 +63,8 @@ function projectFences(client: ApiClient, cwd: string) {
   if (!projects) fencesByClient.set(client, projects = new Map());
   let fences = projects.get(cwd);
   if (!fences) projects.set(cwd, fences = {
-    autoCreateAttempted: false, pendingCloses: 0, killedIds: new Set(),
-    retainedCreations: [], creationSeq: 0, listeners: new Set(),
+    pendingCreates: 0, pendingCloses: 0, pendingRestartIds: new Set(), killedIds: new Set(),
+    retainedCreations: [], creationSeq: 0, mutationSeq: 0, listeners: new Set(),
   });
   return fences;
 }
@@ -253,16 +256,13 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try { return storedShellHeight(localStorage.getItem(SHELL_HEIGHT_STORAGE_KEY), window.innerHeight); } catch { return clampShellHeight(300, window.innerHeight); }
   });
   const termRef = useRef<Terminal | null>(null);
-  const shellMutationSeq = useRef<Map<string, number>>(new Map());
   const resizeOwner = useRef<number | null>(null);
-  const pendingRestartIds = useRef<Set<string>>(new Set());
   const listSeq = useRef(0);
   const listSuccessSeq = useRef(0);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const openRef = useRef(false);
   const loadGeneration = useRef(0);
-  const mutationSeq = useRef(0);
 
   const updateTabs = useCallback((forCwd: string, update: (current: ProjectShellInfo[]) => ProjectShellInfo[], preferredId?: string) => {
     setSnapshot((cur) => {
@@ -280,18 +280,16 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     });
   }, [client]);
 
-  const recordCreation = useCallback((forCwd: string, created: ProjectShellInfo, generation: number) => {
-    const fences = projectFences(client, forCwd);
-    if (fences.killedIds.has(created.id)) return false;
-    mutationSeq.current++;
-    if (!fences.retainedCreations.some(({ shell }) => shell.id === created.id)) {
-      fences.retainedCreations = [...fences.retainedCreations, { shell: created, seq: ++fences.creationSeq }];
-    }
-    if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return true;
-    // A replacement drawer's in-flight list can merge the retained creation.
-    // Reconcile with a fresh list from the open drawer, not the obsolete one.
-    for (const notify of fences.listeners) notify({ kind: "create" });
-    return false;
+  const applyRestart = useCallback((forCwd: string, restarted: ProjectShellInfo) => {
+    setSnapshot((cur) => {
+      if (!ownsSnapshot(cur, client, forCwd) || !cur.shells.some((sh) => sh.id === restarted.id)) return cur;
+      return {
+        ...cur,
+        shells: cur.shells.map((sh) => sh.id === restarted.id ? restarted : sh),
+        // Remount only the selected terminal. The new stream replays any exit of the new PTY.
+        restartNonce: cur.restartNonce + (cur.activeId === restarted.id ? 1 : 0),
+      };
+    });
   }, [client]);
 
   const applyKnownCreations = useCallback((forCwd: string) => {
@@ -302,17 +300,43 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       (current, { shell }) => mergeCreatedShell(current, forCwd, forCwd, shell), shells));
   }, [client, updateTabs]);
 
+  const createShell = useCallback(async (forCwd: string, generation: number, selectCreated = false) => {
+    const fences = projectFences(client, forCwd);
+    fences.pendingCreates++;
+    try {
+      const { shell: created } = await client.createShell(forCwd);
+      if (fences.killedIds.has(created.id)) return;
+      if (!fences.retainedCreations.some(({ shell }) => shell.id === created.id)) {
+        fences.retainedCreations = [...fences.retainedCreations, { shell: created, seq: ++fences.creationSeq }];
+      }
+      if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) {
+        // An overlapping list can merge the retained creation while the current drawer reconciles.
+        for (const notify of fences.listeners) notify({ kind: "create" });
+        return;
+      }
+      fences.mutationSeq++;
+      if (selectCreated) {
+        updateTabs(forCwd, (shells) => mergeCreatedShell(shells, forCwd, forCwd, created), created.id);
+        setError(null);
+      } else {
+        applyKnownCreations(forCwd);
+      }
+    } finally {
+      fences.pendingCreates--;
+    }
+  }, [client, applyKnownCreations, updateTabs]);
+
   const refresh = useCallback(async (forCwd: string, generation: number) => {
     const myListSeq = ++listSeq.current;
     const fences = projectFences(client, forCwd);
     try {
       for (;;) {
-        const seqAtRequest = mutationSeq.current;
+        const seqAtRequest = fences.mutationSeq;
         const creationsAtRequest = fences.creationSeq;
         const r = await client.shells(forCwd);
         if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return r;
-        if (mutationSeq.current !== seqAtRequest) continue; // superseded snapshot: refetch
         if (myListSeq < listSuccessSeq.current) return { ...r, __staleList: true as const };
+        if (fences.mutationSeq !== seqAtRequest) continue; // superseded snapshot: refetch
         const listed = r.shells.filter((sh) => !fences.killedIds.has(sh.id));
         // Trust this list for creations already known when it started. For
         // stale-drawer creations recorded during the request, only retire listed IDs.
@@ -352,6 +376,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
       // A hidden drawer can still hold tabs from its last successful list.
       if (mutation.kind === "kill") removeKilledTab(forCwd, mutation.id);
+      if (mutation.kind === "restart") applyRestart(forCwd, mutation.shell);
       if (!open) return;
       if (mutation.kind === "create") applyKnownCreations(forCwd);
       reconcileStaleMutation(forCwd, mutation.kind === "create");
@@ -371,20 +396,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         const r = await refresh(forCwd, generation);
         if ("__staleList" in r) return;
         if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
+        // Only an authoritative empty list can start a replacement. Pending
+        // creates (manual or automatic) and retained results cover lagging
+        // lists; an explicit close still opts out independently.
         if (!r.shells.length && r.capability.available && !fences.retainedCreations.length
-          && !fences.autoCreateAttempted && !fences.pendingCloses && !fences.killedIds.size) {
-          // Pending and committed explicit closes suppress auto-create
-          // independently of the auto-create attempt's result.
-          fences.autoCreateAttempted = true;
-          let created;
-          try {
-            created = await client.createShell(forCwd);
-          } catch (e) {
-            fences.autoCreateAttempted = false; // failure may retry on reopen
-            throw e;
-          }
-          if (!recordCreation(forCwd, created.shell, generation)) return;
-          applyKnownCreations(forCwd);
+          && !fences.pendingCreates && !fences.pendingCloses && !fences.killedIds.size) {
+          await createShell(forCwd, generation);
         }
       } catch (e) {
         if (shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)
@@ -396,7 +413,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       }
     })();
     return cleanup;
-  }, [open, cwd, client, refresh, recordCreation, applyKnownCreations, removeKilledTab, reconcileStaleMutation]);
+  }, [open, cwd, client, refresh, createShell, applyKnownCreations, removeKilledTab, applyRestart, reconcileStaleMutation]);
 
   if (!open) return null;
   const project = ownsSnapshot(snapshot, client, cwd) ? snapshot : null;
@@ -408,13 +425,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
   };
 
   const newShell = async () => {
-    const forCwd = cwd;
-    const generation = loadGeneration.current;
     try {
-      const created = await client.createShell(forCwd);
-      if (!recordCreation(forCwd, created.shell, generation)) return;
-      updateTabs(forCwd, (shells) => mergeCreatedShell(shells, forCwd, forCwd, created.shell), created.shell.id);
-      setError(null);
+      await createShell(cwd, loadGeneration.current, true);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not start shell", "error");
     }
@@ -430,7 +442,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       await client.killShell(id);
       fences.killedIds.add(id);
       fences.retainedCreations = fences.retainedCreations.filter(({ shell }) => shell.id !== id);
-      mutationSeq.current++;
+      fences.mutationSeq++;
       // Remove it immediately even if a reconciliation list fails (or
       // this drawer is hidden and still holds the old snapshot).
       removeKilledTab(forCwd, id);
@@ -448,26 +460,25 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     const forCwd = cwd;
     const generation = loadGeneration.current;
     setConfirm(null);
-    if (pendingRestartIds.current.has(id)) return; // serialize per shell
-    pendingRestartIds.current.add(id);
-    const mySeq = ++mutationSeq.current;
-    shellMutationSeq.current.set(id, mySeq);
+    const fences = projectFences(client, forCwd);
+    if (fences.pendingRestartIds.has(id)) return; // serialize per shell across drawers
+    fences.pendingRestartIds.add(id);
     try {
-      const r = await client.restartShell(id);
-      mutationSeq.current++; // pre-completion list snapshots are stale
+      const { shell: restarted } = await client.restartShell(id);
+      if (fences.killedIds.has(id)) return;
+      fences.mutationSeq++; // pre-completion list snapshots are stale in any drawer
+      fences.retainedCreations = fences.retainedCreations.map((entry) =>
+        entry.shell.id === id ? { ...entry, shell: restarted } : entry);
       const stale = !shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current);
-      const applyMetadata = !stale || shellMutationSeq.current.get(id) === mySeq;
-      setSnapshot((cur) => ownsSnapshot(cur, client, forCwd) ? {
-        ...cur,
-        shells: applyMetadata ? cur.shells.map((sh) => (sh.id === id ? r.shell : sh)) : cur.shells,
-        // Remount for a fresh stream only if the restarted tab is still selected.
-        restartNonce: cur.restartNonce + (cur.activeId === id ? 1 : 0),
-      } : cur);
-      if (stale) reconcileStaleMutation(forCwd);
+      // Preserve an owned snapshot still held while another project loads.
+      if (!stale || cwdRef.current !== forCwd) applyRestart(forCwd, restarted);
+      if (stale) {
+        for (const notify of fences.listeners) notify({ kind: "restart", shell: restarted });
+      }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not restart shell", "error");
     } finally {
-      pendingRestartIds.current.delete(id);
+      fences.pendingRestartIds.delete(id);
     }
   };
 
@@ -583,8 +594,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           shell={active}
           registerTerm={(t) => { termRef.current = t; }}
           onExit={(id, exitCode) => {
-            shellMutationSeq.current.set(id, ++mutationSeq.current);
-            setSnapshot((cur) => ownsSnapshot(cur, client, cwd) ? {
+            projectFences(client, cwd).mutationSeq++;
+            setSnapshot((cur) => ownsSnapshot(cur, client, cwd) && cur.restartNonce === project?.restartNonce ? {
               ...cur, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited", exitCode, pid: null } : sh)),
             } : cur);
           }}
