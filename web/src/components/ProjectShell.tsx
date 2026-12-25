@@ -43,13 +43,19 @@ const MOBILE_KEYS: { label: string; data: string; title: string }[] = [
 // Requests can outlive a cwd-keyed drawer. Keep their fences and the
 // current drawer's listeners together, scoped to the API client and cwd.
 type RetainedCreation = { shell: ProjectShellInfo; seq: number };
-type StaleMutation = { kind: "create" } | { kind: "kill"; id: string } | { kind: "restart"; shell: ProjectShellInfo };
+type StaleMutation = { kind: "create" } | { kind: "kill"; id: string } | { kind: "restart"; shell: ProjectShellInfo; startedSeq: number };
 type ProjectShellFences = {
   pendingCreates: number;
   pendingCloses: number;
   pendingRestartIds: Set<string>;
   // A confirmed explicit close keeps auto-create suppressed after pendingCloses drains.
   killedIds: Set<string>;
+  // Only an explicit close that empties the project suppresses auto-create;
+  // closing one of several tabs must not block replacement after a reap.
+  suppressAutoCreate: boolean;
+  // mutationSeq of the latest PTY exit per shell: a restart response that
+  // started before that exit must not flip the tab back to running.
+  exitSeqById: Map<string, number>;
   retainedCreations: RetainedCreation[];
   creationSeq: number;
   // Fence in-flight lists even when a mutation belongs to a different drawer instance.
@@ -64,6 +70,7 @@ function projectFences(client: ApiClient, cwd: string) {
   let fences = projects.get(cwd);
   if (!fences) projects.set(cwd, fences = {
     pendingCreates: 0, pendingCloses: 0, pendingRestartIds: new Set(), killedIds: new Set(),
+    suppressAutoCreate: false, exitSeqById: new Map(),
     retainedCreations: [], creationSeq: 0, mutationSeq: 0, listeners: new Set(),
   });
   return fences;
@@ -143,7 +150,9 @@ function ShellTerminal({ client, shell, onExit, registerTerm }: {
       if (!inputBuf) return;
       const data = inputBuf;
       inputBuf = "";
-      inputChain = inputChain.then(() => client.shellInput(shell.id, data)).catch(() => {});
+      // A queued batch must never dispatch after disposal (restart/tab
+      // switch remounts with the same shell id but a new PTY generation).
+      inputChain = inputChain.then(() => { if (!disposed) return client.shellInput(shell.id, data); }).catch(() => {});
     };
     const queueInput = (data: string) => {
       inputBuf += data;
@@ -170,7 +179,7 @@ function ShellTerminal({ client, shell, onExit, registerTerm }: {
       lastRows = term.rows;
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
-        void client.shellResize(shell.id, lastCols, lastRows).catch(() => {});
+        if (!disposed) void client.shellResize(shell.id, lastCols, lastRows).catch(() => {});
       }, 120);
     };
     applyFit();
@@ -280,9 +289,12 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     });
   }, [client]);
 
-  const applyRestart = useCallback((forCwd: string, restarted: ProjectShellInfo) => {
+  const applyRestart = useCallback((forCwd: string, restarted: ProjectShellInfo, startedSeq = 0) => {
+    // Exit observed after this restart began is newer than its response.
+    if ((projectFences(client, forCwd).exitSeqById.get(restarted.id) ?? 0) > startedSeq) return;
     setSnapshot((cur) => {
       if (!ownsSnapshot(cur, client, forCwd) || !cur.shells.some((sh) => sh.id === restarted.id)) return cur;
+      if (cur.shells.some((sh) => sh === restarted)) return cur; // already applied (direct + listener)
       return {
         ...cur,
         shells: cur.shells.map((sh) => sh.id === restarted.id ? restarted : sh),
@@ -306,6 +318,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try {
       const { shell: created } = await client.createShell(forCwd);
       if (fences.killedIds.has(created.id)) return;
+      fences.suppressAutoCreate = false;
       if (!fences.retainedCreations.some(({ shell }) => shell.id === created.id)) {
         fences.retainedCreations = [...fences.retainedCreations, { shell: created, seq: ++fences.creationSeq }];
       }
@@ -338,6 +351,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         if (myListSeq < listSuccessSeq.current) return { ...r, __staleList: true as const };
         if (fences.mutationSeq !== seqAtRequest) continue; // superseded snapshot: refetch
         const listed = r.shells.filter((sh) => !fences.killedIds.has(sh.id));
+        if (listed.length) fences.suppressAutoCreate = false;
         // Trust this list for creations already known when it started. For
         // stale-drawer creations recorded during the request, only retire listed IDs.
         fences.retainedCreations = fences.retainedCreations.filter(({ shell, seq }) =>
@@ -376,7 +390,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
       if (!shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current)) return;
       // A hidden drawer can still hold tabs from its last successful list.
       if (mutation.kind === "kill") removeKilledTab(forCwd, mutation.id);
-      if (mutation.kind === "restart") applyRestart(forCwd, mutation.shell);
+      if (mutation.kind === "restart") applyRestart(forCwd, mutation.shell, mutation.startedSeq);
       if (!open) return;
       if (mutation.kind === "create") applyKnownCreations(forCwd);
       reconcileStaleMutation(forCwd, mutation.kind === "create");
@@ -400,7 +414,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
         // creates (manual or automatic) and retained results cover lagging
         // lists; an explicit close still opts out independently.
         if (!r.shells.length && r.capability.available && !fences.retainedCreations.length
-          && !fences.pendingCreates && !fences.pendingCloses && !fences.killedIds.size) {
+          && !fences.pendingCreates && !fences.pendingCloses && !fences.suppressAutoCreate) {
           await createShell(forCwd, generation);
         }
       } catch (e) {
@@ -441,6 +455,7 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     try {
       await client.killShell(id);
       fences.killedIds.add(id);
+      if (!visibleShells.some((sh) => sh.id !== id)) fences.suppressAutoCreate = true;
       fences.retainedCreations = fences.retainedCreations.filter(({ shell }) => shell.id !== id);
       fences.mutationSeq++;
       // Remove it immediately even if a reconciliation list fails (or
@@ -463,17 +478,23 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
     const fences = projectFences(client, forCwd);
     if (fences.pendingRestartIds.has(id)) return; // serialize per shell across drawers
     fences.pendingRestartIds.add(id);
+    const startedSeq = fences.mutationSeq;
     try {
       const { shell: restarted } = await client.restartShell(id);
       if (fences.killedIds.has(id)) return;
       fences.mutationSeq++; // pre-completion list snapshots are stale in any drawer
-      fences.retainedCreations = fences.retainedCreations.map((entry) =>
-        entry.shell.id === id ? { ...entry, shell: restarted } : entry);
+      if ((fences.exitSeqById.get(id) ?? 0) <= startedSeq) {
+        fences.retainedCreations = fences.retainedCreations.map((entry) =>
+          entry.shell.id === id ? { ...entry, shell: restarted } : entry);
+      }
       const stale = !shouldApplyShellResult(forCwd, cwdRef.current, generation, loadGeneration.current);
-      // Preserve an owned snapshot still held while another project loads.
-      if (!stale || cwdRef.current !== forCwd) applyRestart(forCwd, restarted);
+      // Always offer to the owned snapshot: after a same-cwd client switch
+      // whose list failed, the retained snapshot is still this client's and
+      // no listener of this client is mounted. applyRestart no-ops when the
+      // snapshot belongs to another client/project or was already applied.
+      applyRestart(forCwd, restarted, startedSeq);
       if (stale) {
-        for (const notify of fences.listeners) notify({ kind: "restart", shell: restarted });
+        for (const notify of fences.listeners) notify({ kind: "restart", shell: restarted, startedSeq });
       }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "could not restart shell", "error");
@@ -534,8 +555,9 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
               void copyText(sel).then((ok) => onNotify(ok ? "Copied" : "Copy failed", ok ? "success" : "error"));
             }}><Copy size={12} /></IconButton>
             <IconButton label="Paste into shell" onClick={() => {
+              const target = termRef.current; // bind to the shell active at click time
               void navigator.clipboard?.readText()
-                .then((text) => { if (text) termRef.current?.paste(text); termRef.current?.focus(); })
+                .then((text) => { if (text && target && termRef.current === target) { target.paste(text); target.focus(); } })
                 .catch(() => onNotify("Paste needs clipboard permission — use Ctrl+Shift+V", "error"));
             }}><ClipboardPaste size={12} /></IconButton>
             <IconButton label="Restart shell" onClick={() => setConfirm({ kind: "restart", id: active.id })}><RotateCcw size={12} /></IconButton>
@@ -594,7 +616,8 @@ export function ProjectShellDrawer({ open, cwd, client, onClose, onNotify }: {
           shell={active}
           registerTerm={(t) => { termRef.current = t; }}
           onExit={(id, exitCode) => {
-            projectFences(client, cwd).mutationSeq++;
+            const fences = projectFences(client, cwd);
+            fences.exitSeqById.set(id, ++fences.mutationSeq);
             setSnapshot((cur) => ownsSnapshot(cur, client, cwd) && cur.restartNonce === project?.restartNonce ? {
               ...cur, shells: cur.shells.map((sh) => (sh.id === id ? { ...sh, status: "exited", exitCode, pid: null } : sh)),
             } : cur);

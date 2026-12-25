@@ -6,11 +6,13 @@ import type { ApiClient, ProjectShellInfo } from "../../api/client";
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     cols = 80; rows = 24; textarea = null;
+    pasted: string[] = []; dataHandler: ((d: string) => void) | null = null;
+    constructor() { ((globalThis as any).__terms ??= []).push(this); }
     loadAddon() {} open() {} focus() {} write() {} dispose() {}
-    onData() { return { dispose() {} }; }
+    onData(cb: (d: string) => void) { this.dataHandler = cb; return { dispose() {} }; }
     attachCustomKeyEventHandler() {}
     getSelection() { return ""; }
-    paste() {}
+    paste(text: string) { this.pasted.push(text); }
   },
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
@@ -62,9 +64,13 @@ const drawer = (client: ApiClient, cwd: string, open = true, key?: string) => (
 const listOk = (cwd: string, shells: ProjectShellInfo[]) => ({ cwd, shells, capability: cap });
 
 vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-vi.stubGlobal("EventSource", class { close() {} });
+vi.stubGlobal("EventSource", class {
+  onmessage: ((m: { data: string }) => void) | null = null; onerror: unknown = null;
+  constructor() { ((globalThis as any).__sources ??= []).push(this); }
+  close() {}
+});
 
-afterEach(() => { cleanup(); });
+afterEach(() => { cleanup(); (globalThis as any).__terms = []; (globalThis as any).__sources = []; });
 
 describe("ProjectShellDrawer project fencing", () => {
   it("A→B failed refresh never exposes A's shells under B", async () => {
@@ -764,5 +770,77 @@ describe("ProjectShellDrawer project fencing", () => {
     expect(screen.getByRole("tab", { name: /a2/ })).toBeTruthy();
     expect(screen.getByRole("tab", { name: /a1/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("alert").textContent).toContain("net");
+  });
+
+  it("delayed restart response does not overwrite a newer PTY exit", async () => {
+    const { client, lists, restarts } = makeClient();
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    await act(async () => {}); // stream ticket -> EventSource
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    const src = (globalThis as any).__sources.at(-1);
+    await act(async () => src.onmessage({ data: JSON.stringify({ kind: "exit", exitCode: 3 }) }));
+    expect(screen.getByRole("tab", { name: /a1/ }).textContent).toContain("exited");
+    fireEvent.click(screen.getByRole("tab", { name: /a2/ }));
+    await act(async () => restarts[0].resolve({ shell: { ...shell("a1", "/a"), pid: 222 } }));
+    expect(screen.getByRole("tab", { name: /a1/ }).textContent).toContain("exited");
+  });
+
+  it("closing a non-last tab does not suppress auto-create after survivor reap", async () => {
+    const { client, raw, lists, kills } = makeClient();
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    fireEvent.click(screen.getByLabelText("Close shell tab 1"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close shell" }));
+    await act(async () => kills[0].resolve({}));
+    view.rerender(drawer(client, "/a", false));
+    view.rerender(drawer(client, "/a", true));
+    await act(async () => lists.get("/a")![1].resolve(listOk("/a", []))); // survivor idle-reaped
+    expect(raw.createShell).toHaveBeenCalledTimes(1);
+  });
+
+  it("deferred clipboard paste never lands in a different shell", async () => {
+    const { client, lists } = makeClient();
+    const clip = deferred<string>();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => clip.promise } });
+    render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a"), shell("a2", "/a")])));
+    fireEvent.click(screen.getByLabelText("Paste into shell"));
+    fireEvent.click(screen.getByRole("tab", { name: /a2/ }));
+    await act(async () => clip.resolve("secret-for-a1"));
+    const pasted = ((globalThis as any).__terms as any[]).flatMap((t) => t.pasted);
+    expect(pasted).toEqual([]);
+  });
+
+  it("queued input batch does not dispatch after terminal disposal", async () => {
+    const { client, raw, lists } = makeClient();
+    const first = deferred<unknown>();
+    raw.shellInput.mockImplementationOnce(() => first.promise);
+    const view = render(drawer(client, "/a"));
+    await act(async () => lists.get("/a")![0].resolve(listOk("/a", [shell("a1", "/a")])));
+    const term = (globalThis as any).__terms.at(-1);
+    const wait = () => act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    term.dataHandler("a"); await wait(); // first POST in flight
+    term.dataHandler("b"); await wait(); // second batch queued on chain
+    view.rerender(drawer(client, "/a", false)); // dispose terminal
+    await act(async () => first.resolve({}));
+    await wait();
+    expect(raw.shellInput.mock.calls.map((c: any[]) => c[1])).toEqual(["a"]);
+  });
+
+  it("restart completion survives same-cwd client switch with failed lists", async () => {
+    const a = makeClient(); const b = makeClient();
+    const view = render(drawer(a.client, "/a"));
+    const exited = { ...shell("a1", "/a"), status: "exited" as const, pid: null, exitCode: 1 };
+    await act(async () => a.lists.get("/a")![0].resolve(listOk("/a", [exited])));
+    fireEvent.click(screen.getByLabelText("Restart shell"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Restart shell" }));
+    view.rerender(drawer(b.client, "/a")); // same cwd, other client
+    await act(async () => b.lists.get("/a")![0].reject(new Error("b down")));
+    await act(async () => a.restarts[0].resolve({ shell: { ...shell("a1", "/a"), pid: 222 } }));
+    view.rerender(drawer(a.client, "/a"));
+    await act(async () => a.lists.get("/a")![1].reject(new Error("a down")));
+    expect(screen.getByRole("tab", { name: /a1/ }).textContent).not.toContain("exited");
   });
 });
