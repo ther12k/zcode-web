@@ -48,6 +48,8 @@ export interface DraftInput {
   readonly model: string;
   readonly reasoningLevel: string;
   readonly mode: string;
+  /** permission selection revision bound at snapshot creation (queue/steer safe) */
+  readonly modeRev?: number;
   readonly attachments: readonly Readonly<{ uploadRef: string; name: string }>[];
 }
 

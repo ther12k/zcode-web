@@ -20,6 +20,7 @@ import { compactModelRef, compactProviderId, filterModels, groupModels, modelLab
 import { friendlyToolRows, parseToolDetail, toolDetailSummary } from "../lib/toolDetail";
 import { activeAgentsSummary, bindTodoSnapshot, subagentDetailRows, changedSummary, fetchBoundedJson, gitCapabilityRetryDelayMs, gitEnabled, handleGitStatusForbidden, GIT_POLL_TIMEOUT_MS, LatestPoll, todoSummary, todosExpandedFor, visibleTodos, type TodoSnapshot } from "../lib/parity";
 import { MODEL_ICON_PATHS } from "../lib/modelIcons";
+import { choosePermission, confirmPermissionChoice, defaultPermissionMode, permissionSyncDecision, promotePermissionChoice, sessionPermissionMode, syncPermissionChoice, type PermissionChoices } from "../lib/permissionMode";
 import type { TerminalEntry } from "./Telemetry";
 // ZWUI-069: telemetry surfaces (token audit dialog, terminal drawer) load on
 // demand — off the initial parse tree until first opened
@@ -104,7 +105,36 @@ export function ChatPanel({
   const [recentModelRefs, setRecentModelRefs] = useState(() => loadPrefs().recentModels);
   const modelSearchInput = useRef<HTMLInputElement>(null);
   const modelLoadSeq = useRef(0);
-  const [mode, setMode] = useState(defaultMode);
+  const [modeChoices, setModeChoices] = useState<PermissionChoices>({});
+  const modeChange = useRef(0);
+  // send-success confirmations, by request identity: a run that succeeded
+  // offscreen (user viewing another session) is confirmed when its session
+  // is viewed again, before that view's session load syncs the picker
+  const modeConfirmSeq = useRef(0);
+  const confirmedModeRequests = useRef(new Set<string>());
+  const submittedModeRev = useRef(new Map<string, number>());
+  const modeChoicesRef = useRef<PermissionChoices>({});
+  modeChoicesRef.current = modeChoices;
+  // caps polling hands us a fresh modes array identity; the session-load
+  // effect must read modes through a ref or it reloads history every poll
+  const modesRef = useRef(modes);
+  modesRef.current = modes;
+  const modeChoice = modeChoices[runKey];
+  const mode = modeChoice && modes.includes(modeChoice.mode)
+    ? modeChoice.mode : defaultPermissionMode(defaultMode, modes);
+  const selectMode = useCallback((next: string) => {
+    if (!modes.includes(next)) return;
+    modeChange.current += 1;
+    setModeChoices((choices) => choosePermission(choices, runKey, next, modeChange.current));
+    if (next !== "yolo") savePrefs({ mode: next });
+  }, [modes, runKey]);
+  // revision of the dirty choice the composer currently carries, bound into
+  // the immutable submission snapshot at creation (queue/steer dispatch later
+  // must never rebind to a newer selection)
+  const currentModeRev = useCallback(() => {
+    const choice = modeChoicesRef.current[runKey];
+    return choice?.dirty && choice.mode === mode ? choice.rev : undefined;
+  }, [runKey, mode]);
   const [model, setModel] = useState("");
   const [menu, setMenu] = useState<"mode" | "model" | "project" | "view" | "reasoning" | null>(null);
   // per-turn action menu ("…" byline control) — keyed by turn id
@@ -354,6 +384,24 @@ export function ChatPanel({
     if (d.session?.lastModel) { const lm = d.session.lastModel; const ref = `${lm.providerId}/${lm.modelId}`; setModel((cur) => modelsRef.current.some((m) => m.ref === ref) ? ref : (modelsRef.current.find((m) => m.model === lm.modelId)?.ref || cur)); } if (d.session?.id && d.session?.title) onSessionMeta?.({ id: d.session.id, title: d.session.title, directory: d.session.directory, goal: d.session.goal ?? undefined, todos: d.todos ?? [], workedMs: d.workedMs ?? undefined });
     considerAdoption(d);
   }, [onSessionMeta, considerAdoption]);
+  // Confirm a succeeded send's submitted mode as persisted. Declared before
+  // the session-load effect so returning to a session whose run succeeded
+  // offscreen confirms first, then the load syncs the stored record (an
+  // external switch since then wins). Keyed by request identity, not phase
+  // alone: phase may already be "succeeded" on both sessions switched between.
+  useEffect(() => {
+    if (run.phase !== "succeeded" || !run.sessionId || !run.requestId) return;
+    if (confirmedModeRequests.current.has(run.requestId)) return;
+    const submitted = runs.lastSubmission(`${cwd}::${run.sessionId}`) ?? runs.lastSubmission(`${cwd}::${runKey}`);
+    if (!submitted || submitted.requestId !== run.requestId) return;
+    confirmedModeRequests.current.add(run.requestId);
+    modeConfirmSeq.current += 1;
+    const submittedRev = submittedModeRev.current.get(run.requestId);
+    submittedModeRev.current.delete(run.requestId);
+    setModeChoices((choices) => confirmPermissionChoice(
+      promotePermissionChoice(choices, runKey, run.sessionId!), run.sessionId!, submitted.mode, submittedRev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, run.phase, run.jobId, run.requestId, run.sessionId]);
   // initial load — full replace only when the session (or an explicit
   // re-select reload) changes
   useEffect(() => {
@@ -368,8 +416,43 @@ export function ChatPanel({
     stickToBottom.current = true;
     setHistory({ turns: [], total: 0, hasMore: false });
     setHistoryLoading(true);
+    const modeChangeAtLoad = modeChange.current;
+    const modeConfirmAtLoad = modeConfirmSeq.current;
+    // If a send-success confirmation lands while this load is in flight, its
+    // stored mode may predate the confirmation (stale) OR postdate an
+    // external switch that happened after the turn finished server-side
+    // (fresh Ask) — indistinguishable, so discard and re-read. The fresh
+    // read captures post-confirmation truth; a newer explicit user
+    // selection (modeChange) still aborts sync entirely.
+    const syncPermission = (d: Awaited<ReturnType<typeof client.session>>, changeAtLoad: number, confirmAtLoad: number, attempt: number) => {
+      if (!alive || activeSessionRef.current !== sessionId) return;
+      const decision = permissionSyncDecision(changeAtLoad, modeChange.current, confirmAtLoad, modeConfirmSeq.current, attempt);
+      if (decision === "sync") {
+        const storedMode = sessionPermissionMode(d.session, modesRef.current);
+        const activeRun = runs.getRun(`${cwd}::${sessionId}`);
+        const pendingMode = ["submitting", "queued", "running"].includes(activeRun.phase)
+          ? runs.lastSubmission(`${cwd}::${sessionId}`)?.mode ?? null : null;
+        setModeChoices((choices) => syncPermissionChoice(choices, sessionId, storedMode, pendingMode));
+        return;
+      }
+      if (decision === "abort") return;
+      const retryChange = modeChange.current;
+      const retryConfirm = modeConfirmSeq.current;
+      void client.session(sessionId, 1, 0)
+        .then((fresh) => {
+          if (fresh.session?.id && fresh.session.id !== sessionId) return;
+          syncPermission(fresh, retryChange, retryConfirm, attempt + 1);
+        })
+        .catch(() => { /* keep current picker; next load resyncs */ });
+    };
     void client.session(sessionId, HISTORY_PAGE, 0)
-      .then((d) => { if (alive) applySessionPage(d); })
+      .then((d) => {
+        if (!alive || activeSessionRef.current !== sessionId || (d.session?.id && d.session.id !== sessionId)) return;
+        applySessionPage(d);
+        // Only the full load syncs permissions. Polls must not overwrite a
+        // composer choice for the next send, even on the same session.
+        syncPermission(d, modeChangeAtLoad, modeConfirmAtLoad, 0);
+      })
       .catch((e) => { if (alive) { setTodoSnapshot(null); setTodosOpenFor(null); onNotify(e instanceof ApiError ? e.message : String(e), "error"); } })
       .finally(() => { if (alive) setHistoryLoading(false); });
     return () => { alive = false; };
@@ -563,6 +646,9 @@ export function ChatPanel({
     if (!sessionId && run.sessionId && run.phase !== "idle" && viewKeyRef.current === `new:${newChatNonce}`) {
       // keep anything typed since submit: the draft key flips with the URL
       if (input) saveDraft(`${cwd}::${run.sessionId}`, input);
+      // an explicit permission choice (e.g. Full access) made on the draft
+      // belongs to the session it created — promotion must not drop it
+      setModeChoices((choices) => promotePermissionChoice(choices, `new:${newChatNonce}`, run.sessionId!));
       onSessionCreated?.(run.sessionId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -662,7 +748,7 @@ export function ChatPanel({
         name: m,
         desc: `Switch to ${m} mode`,
         group: "Mode",
-        run: () => { setMode(m); savePrefs({ mode: m }); },
+        run: () => selectMode(m),
       })),
       { name: "model", desc: "Choose the model", group: "Chat", run: () => { setMenu("model"); } },
       { name: "stop", desc: "Stop the running turn", group: "Chat", run: () => { stopRunRef.current?.(); } },
@@ -686,7 +772,7 @@ export function ChatPanel({
       run: () => {},
     }));
     return [...local, ...cliBuiltins, ...custom];
-  }, [modes, customCommands, onSlashAction]);
+  }, [modes, customCommands, onSlashAction, selectMode]);
   // palette shows while the draft is exactly "/query" (no space yet) and
   // wasn't dismissed with Escape for this draft
   const [cmdDismissed, setCmdDismissed] = useState(false);
@@ -1036,7 +1122,7 @@ export function ChatPanel({
     const sub = snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
     setQueuedSubmissions((q) => [...q, { ...sub, queuedAt: Date.now() }]);
@@ -1045,7 +1131,7 @@ export function ChatPanel({
     touchDraft();
     saveDraft(draftKey, "");
     return true;
-  }, [input, attachments, uploading, providerLive, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft]);
+  }, [input, attachments, uploading, providerLive, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, currentModeRev]);
 
   // ZWUI-050: the manager owns the POST, the stream and the poll; this panel
   // only supplies view concerns. Submissions are immutable snapshots built
@@ -1053,6 +1139,9 @@ export function ChatPanel({
   // the live composer, and acceptance may only clear the draft revision that
   // was actually submitted (mayClearDraft).
   const submitWith = useCallback((sub: Submission, opts: { clearDraft: boolean; submitView: string }) => {
+    // the selection revision was bound immutably at snapshot creation;
+    // dispatch/retry must never rebind it to a newer selection
+    if (sub.modeRev !== undefined) submittedModeRev.current.set(sub.requestId, sub.modeRev);
     void runs.submitRun(`${cwd}::${opts.submitView}`, sub, client, {
       onAccepted: (accepted, acceptedSub) => {
         if (opts.clearDraft && mayClearDraft({ draftKey, revision: draftRevRef.current }, acceptedSub)) {
@@ -1113,13 +1202,13 @@ export function ChatPanel({
     const sub = snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID());
     setSteerPending(sub);
     setInput(""); setAttachments([]); touchDraft(); saveDraft(draftKey, "");
     stopRun();
-  }, [input, attachments, uploading, providerLive, busy, run.jobId, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, stopRun]);
+  }, [input, attachments, uploading, providerLive, busy, run.jobId, draftKey, cwd, sessionId, model, effectiveReasoningLevel, mode, touchDraft, stopRun, currentModeRev]);
 
   const steerSettling = useRef(false);
   useEffect(() => {
@@ -1148,10 +1237,10 @@ export function ChatPanel({
     submitWith(snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode,
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(),
       attachments: attachments.map((a) => ({ uploadRef: a.path, name: a.name })),
     }, randomUUID()), { clearDraft: true, submitView: runKey });
-  }, [guard, busy, queueCurrentDraft, input, attachments, draftKey, cwd, sessionId, mode, model, effectiveReasoningLevel, runKey, submitWith]);
+  }, [guard, busy, queueCurrentDraft, input, attachments, draftKey, cwd, sessionId, mode, model, effectiveReasoningLevel, runKey, submitWith, currentModeRev]);
 
   // ambiguous delivery: the POST threw, so the server may have already
   // accepted the request. Reuse the SAME request id and exact payload — the
@@ -1182,9 +1271,9 @@ export function ChatPanel({
     submitWith(snapshotSubmission({
       draftKey, revision: draftRevRef.current,
       projectKey: cwd, cwd, sessionId,
-      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, attachments: [],
+      text, model: model || "", reasoningLevel: effectiveReasoningLevel, mode, modeRev: currentModeRev(), attachments: [],
     }, randomUUID()), { clearDraft: false, submitView: runKey });
-  }, [guard, draftKey, cwd, sessionId, mode, model, runKey, submitWith, effectiveReasoningLevel]);
+  }, [guard, draftKey, cwd, sessionId, mode, model, runKey, submitWith, effectiveReasoningLevel, currentModeRev]);
 
   // "Edit and resend" loads a historical prompt into the composer — an
   // explicit replace of the draft, surfaced to the user when one existed
@@ -1940,8 +2029,8 @@ export function ChatPanel({
                     </button>
                   ) : null}
                 </span>
-                {mode === "plan" && (
-                  <button className="plan-apply" onClick={() => { setMode("build"); savePrefs({ mode: "build" }); textarea.current?.focus(); }}>
+                {mode === "plan" && modes.includes("build") && (
+                  <button className="plan-apply" onClick={() => { selectMode("build"); textarea.current?.focus(); }}>
                     <SquarePen size={12} />Switch to Build to apply
                   </button>
                 )}
@@ -2216,7 +2305,7 @@ export function ChatPanel({
                             if (e.key === "Enter") {
                               e.preventDefault();
                               const text = editingQueued.text.trim();
-                              if (text) void client.editQueuedSend(q.jobId, text)
+                              if (text) void client.editQueuedSend(q.jobId, { text })
                                 .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
                                 .catch(() => setEditingQueued(null));
                             }
@@ -2227,7 +2316,7 @@ export function ChatPanel({
                           onClick={() => {
                             const text = editingQueued.text.trim();
                             if (!text) return;
-                            void client.editQueuedSend(q.jobId, text)
+                            void client.editQueuedSend(q.jobId, { text })
                               .then((r) => { setServerQueue(r.queue); setEditingQueued(null); })
                               .catch(() => setEditingQueued(null));
                           }}>Save</button>
@@ -2235,7 +2324,7 @@ export function ChatPanel({
                     ) : (
                       <>
                         <span className="queued-prompt-text">{q.text.slice(0, 48)}{q.text.length > 48 ? "…" : ""}</span>
-                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
+                        <span className="queued-prompt-meta">{q.model || "session model"} · {q.mode === "yolo" ? "Full access" : q.mode}{q.reasoningLevel ? ` · ${q.reasoningLevel}` : ""}</span>
                         <button type="button" className="queued-item-edit" aria-label={`Edit queued send: ${q.text.slice(0, 20)}`}
                           onClick={() => setEditingQueued({ jobId: q.jobId, text: q.text })}>✎</button>
                       </>
@@ -2329,24 +2418,24 @@ export function ChatPanel({
                 <IconButton label="Attach a file" onClick={() => fileInput.current?.click()}><Plus size={17} /></IconButton>
               </div>
               <div className="composer-menu-wrap">
-                <button className="mode-picker" aria-haspopup="menu" aria-expanded={menu === "mode"} onClick={() => setMenu(menu === "mode" ? null : "mode")}>
-                  <ShieldCheck size={13} /><span>{mode === "yolo" ? "Full access" : mode}</span><ChevronDown size={11} />
+                <button className="mode-picker" aria-label={`Permission mode: ${mode === "yolo" ? "Full access" : mode.charAt(0).toUpperCase() + mode.slice(1)}`} aria-haspopup="menu" aria-expanded={menu === "mode"} onClick={() => setMenu(menu === "mode" ? null : "mode")}>
+                  <ShieldCheck size={13} /><span>{mode === "yolo" ? "Full access" : mode.charAt(0).toUpperCase() + mode.slice(1)}</span><ChevronDown size={11} />
                 </button>
                 {menu === "mode" && (
-                  <div className="popover mode-popover" role="menu" aria-label="Execution mode">
-                    <div className="popover-label">EXECUTION MODE</div>
+                  <div className="popover mode-popover" role="menu" aria-label="Permission mode">
+                    <div className="popover-label">PERMISSION MODE</div>
                     {modes.map((m) => ({
                       id: m,
                       // the desktop's display name for the unrestricted mode
                       label: m === "yolo" ? "Full access" : m.charAt(0).toUpperCase() + m.slice(1),
                       description: ({
                         plan: "Think it through before building",
-                        build: "Make changes to project files",
+                        build: "Ask before running sensitive tools",
                         edit: "Edit files with confirmation",
-                        yolo: "Run without asking (trusted repos)",
-                      } as Record<string, string>)[m] || "Server-advertised execution mode",
+                        yolo: "Run tools without asking",
+                      } as Record<string, string>)[m] || "Server-advertised permission mode",
                     })).map((item) => (
-                      <button key={item.id} role="menuitemradio" aria-checked={mode === item.id} onClick={() => { setMode(item.id); savePrefs({ mode: item.id }); setMenu(null); }}>
+                      <button key={item.id} role="menuitemradio" aria-checked={mode === item.id} onClick={() => { selectMode(item.id); setMenu(null); }}>
                         {item.id === "plan" ? <MessageSquare size={15} /> : item.id === "yolo" ? <ShieldCheck size={15} /> : <SquarePen size={15} />}
                         <span><b>{item.label}</b><small>{item.description}</small></span>
                         {mode === item.id && <Check size={13} className="success-text" />}

@@ -28,7 +28,7 @@ process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = join(home, "provider", "zcode-b
 process.env.FAKE_SCENARIO_FILE = scenarioFile;
 
 const { JobManager, config, retryTargetDirectory } = await import("../server/zcode.js");
-const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError } = await import("../server/agent-host.mjs");
+const { translateLegacyProviders, resolveBuiltinProviderPath, AgentHost, isSessionNotFoundError, actualModeFrom } = await import("../server/agent-host.mjs");
 const { ProtocolClient } = await import("../server/protocol-client.mjs");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -91,6 +91,20 @@ test("translateLegacyProviders maps kinds, models, defaults, and reasoning", () 
   assert.deepEqual(doc.config.defaultModelSelection, { providerId: "mockprov", modelId: "m1" });
   assert.equal(skipped.length, 1);
   assert.match(skipped[0], /weird/);
+});
+
+test("actualModeFrom prefers real-CLI settings over lagging projection", () => {
+  // probed real CLI: fresh yolo create reports settings yolo, projection build
+  assert.equal(actualModeFrom({
+    settings: { permission: { mode: "yolo" }, mode: { current: "yolo" } },
+    projection: { mode: "build", sessionId: "unknown" },
+    session: { mode: "build" },
+  }), "yolo");
+  assert.equal(actualModeFrom({ settings: { mode: { current: "edit" } }, projection: { mode: "build" } }), "edit");
+  assert.equal(actualModeFrom({ projection: { mode: "plan" }, session: { mode: "build" } }), "plan");
+  assert.equal(actualModeFrom({ settings: { permission: { mode: "guarded" } }, session: { mode: "build" } }), "build");
+  assert.equal(actualModeFrom({}), null);
+  assert.equal(actualModeFrom(null), null);
 });
 
 test("resolveBuiltinProviderPath honors the env override", () => {
@@ -516,6 +530,61 @@ test("agent engine: level-race rejection self-heals by re-reading availability a
   }
 });
 
+test("agent engine: queued switch to Full access confirms mode before sending and auto-allows once", async () => {
+  writeFileSync(scenarioFile, "plain");
+  const logFile = join(home, "permission-mode.log");
+  process.env.FAKE_LOG = logFile;
+  const mgr = newManager();
+  try {
+    const { job: blocking } = mgr.start({ text: "perm-hold build", sessionId: null, cwd: ROOT, mode: "build" });
+    const req = await waitFor(() => blocking.lines.find((l) => l.line?.type === "permission.request"), 5000, "Build holds");
+    const sessionId = blocking.sessionId;
+    const { job, queued } = mgr.start({ text: "perm-hold queued", sessionId, cwd: ROOT, mode: "build" });
+    assert.equal(queued, true);
+    assert.equal(mgr.editQueued(job.id, { mode: "yolo" })[0].permissionMode, "full-access");
+    await mgr.resolvePermission({ sessionId, requestId: req.line.payload.requestId, optionId: "rejectOnce" });
+    const done = await waitFor(() => job.lines.find((l) => l.kind === "done"), 5000, "Full access completes without UI");
+    assert.equal(done.status, "succeeded");
+    assert.equal(job.lines.find((l) => l.line?.type === "turn.completed")?.line.payload.response, "perm:allow");
+    assert.ok(!job.lines.some((l) => l.line?.type === "permission.request"));
+    const frames = readFileSync(logFile, "utf8").trim().split("\n").map(JSON.parse);
+    const switchIndex = frames.findIndex((f) => f.method === "session/setMode" && f.params.mode === "yolo");
+    const sendIndex = frames.findIndex((f) => f.method === "session/send" && f.params.content === "perm-hold queued");
+    assert.ok(switchIndex >= 0 && switchIndex < sendIndex, "dispatch applies edited mode before sending");
+    assert.equal(frames[switchIndex].params.sessionId, sessionId);
+    assert.deepEqual(frames.find((f) => f.method === "__permAnswer" && f.params.decision === "allow")?.params,
+      { toolName: "Bash", decision: "allow", reason: "approved once" });
+
+    const { job: ask } = mgr.start({ text: "perm-hold back to build", sessionId, cwd: ROOT, mode: "build" });
+    const askReq = await waitFor(() => ask.lines.find((l) => l.line?.type === "permission.request"), 5000, "Build holds again");
+    await mgr.resolvePermission({ sessionId, requestId: askReq.line.payload.requestId, optionId: "rejectOnce" });
+    await waitFor(() => ask.lines.some((l) => l.kind === "done"), 5000, "Build completes after answer");
+  } finally {
+    delete process.env.FAKE_LOG;
+    await disposeManager(mgr);
+  }
+});
+
+test("permission policy: Full access does not approve for unconfirmed or mismatched sessions", async () => {
+  const host = Object.create(AgentHost.prototype);
+  host.sessions = new Map([
+    ["sess_full", { mode: "yolo" }], ["sess_unknown", { mode: null }],
+    ...["plan", "build", "edit"].map((mode) => [`sess_${mode}`, { mode }]),
+  ]);
+  host.pendingPermissions = new Map();
+  host.listeners = new Set();
+  const request = { requestId: "req_bash", toolName: "Bash" };
+  for (const sid of [undefined, "sess_other", "sess_unknown", "sess_plan", "sess_build", "sess_edit", ["sess_full"]]) {
+    const held = host.handlePermissionRequest({ ...request, sessionId: sid });
+    assert.ok(held instanceof Promise, `request for ${sid} must stay held`);
+    host.sweepAllPermissions("test");
+    assert.equal((await held).decision, "deny");
+  }
+  assert.equal(host.handlePermissionRequest({ toolName: "Bash", sessionId: "sess_full" }).decision, "deny", "no request ID");
+  const always = { optionId: "allowAlways", kind: "allow_always", response: { decision: "allow", permissionUpdates: [{}] } };
+  assert.deepEqual(host.handlePermissionRequest({ ...request, sessionId: "sess_full", options: [always] }), { decision: "allow" });
+});
+
 test("agent engine: held permissions round-trip an allow from the UI, malformed resolves are distinguishable", async () => {
   writeFileSync(scenarioFile, "plain");
   const mgr = newManager();
@@ -664,12 +733,12 @@ test("agent engine: user input declines cleanly, kill switch and watchdog cancel
   }
 });
 
-test("agent engine: ZCODE_AGENT_PERM_UI=0 restores the deny-only bridge", async () => {
+test("agent engine: ZCODE_AGENT_PERM_UI=0 denies ordinary requests even in Full access", async () => {
   writeFileSync(scenarioFile, "plain");
   process.env.ZCODE_AGENT_PERM_UI = "0";
   const mgr = newManager();
   try {
-    const { job } = mgr.start({ text: "perm-hold please", sessionId: null, cwd: ROOT, mode: "build", model: null });
+    const { job } = mgr.start({ text: "perm-hold please", sessionId: null, cwd: ROOT, mode: "yolo", model: null });
     await waitFor(() => job.lines.find((l) => l.kind === "done"), 15_000, "done");
     assert.ok(!job.lines.some((l) => l.kind === "line" && l.line?.type === "permission.request"), "no permission line under the kill switch");
     const completed = job.lines.find((l) => l.kind === "line" && l.line?.type === "turn.completed");

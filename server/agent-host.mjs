@@ -133,7 +133,14 @@ export function isSessionNotFoundError(e) {
 // an explicit setMode before send, not a silent assumption.
 const KNOWN_MODES = new Set(["plan", "build", "edit", "yolo"]);
 export function actualModeFrom(result) {
+  // Real CLI (probed 2026-12-24): a fresh session created with mode yolo
+  // reports settings.permission.mode/settings.mode.current = "yolo" while
+  // projection.mode/session.mode still say "build" until the session
+  // materializes on first send/setMode-to-a-different-mode. Settings is
+  // the runtime truth; projection is a lagging view. Prefer settings.
   const candidates = [
+    result?.settings?.permission?.mode,
+    result?.settings?.mode?.current,
     result?.projection?.mode,
     result?.projection?.session?.mode,
     result?.session?.mode,
@@ -313,14 +320,10 @@ export class AgentHost {
    *  option's response verbatim, and so do we (bootstrap interaction-broker:
    *  exact optionId match → option.response).
    *
-   *  Three regimes, in order:
-   *   1. workflow run confirmations (CreateWorkflow/Amend/Resume) auto-allow
-   *      under the DWF switch — unchanged behavior, verified live;
-   *   2. ZCODE_AGENT_PERM_UI=0 denies everything else outright (rollback to
-   *      the pre-UI bridge);
-   *   3. otherwise HOLD the RPC: the request surfaces to the web UI over the
-   *      job stream (permission.request line) and resolves when the user
-   *      picks an option, the watchdog times out, or the turn/session ends. */
+   *  Workflow confirmations retain their existing DWF policy. For ordinary
+   *  tools, ZCODE_AGENT_PERM_UI=0 denies even in Full access. Otherwise a
+   *  confirmed yolo mode for this exact session allows the individual call;
+   *  other requests are held for the UI, timeout, or turn/session end. */
   handlePermissionRequest(params) {
     const tool = String(params?.toolName || "");
     const isWorkflowRunConfirmation = tool === "CreateWorkflow" || tool === "AmendWorkflow" || tool === "ResumeWorkflowRun";
@@ -329,6 +332,17 @@ export class AgentHost {
     }
     if (process.env.ZCODE_AGENT_PERM_UI === "0") {
       return { decision: "deny", reason: "denied by zcode-web bridge (permission UI disabled)" };
+    }
+    const { sessionId, requestId, toolName, options } = params ?? {};
+    if (!isWorkflowRunConfirmation && typeof toolName === "string" && toolName.trim()
+        && typeof requestId === "string" && requestId.trim()
+        && typeof sessionId === "string" && this.sessions.get(sessionId)?.mode === "yolo") {
+      // Echo a one-shot allow when offered. Never apply an "always allow"
+      // rule: Full access should stop applying when the session mode changes.
+      const once = (Array.isArray(options) ? options : []).find((o) =>
+        (o?.optionId === "allowOnce" || o?.kind === "allow_once" || o?.kind === "allow")
+        && o.response?.decision === "allow" && o.response.permissionUpdates == null);
+      return once?.response ?? { decision: "allow" };
     }
     return this.holdPermission(params);
   }
@@ -594,6 +608,8 @@ export class AgentHost {
   /** Wait for storage/registry startup, then create-or-resume a session.
    *  strict: a failed resume throws instead of creating a fresh session. */
   async ensureSession({ resumeId, mode, strict = false, confirmNewSession = false }) {
+    // Do not approve off the previous turn's cache while resume is pending.
+    if (resumeId) this.sessions.set(resumeId, { mode: null });
     // storage migration can take a moment on first boot of a new CLI version
     await this.client.request("runtime/capabilities", {}, 30_000).catch(() => null);
     const captureLevels = (result, sessionId) => {
@@ -606,6 +622,7 @@ export class AgentHost {
     // ZCODE_AGENT_DWF=0 is the kill switch.
     const dwf = process.env.ZCODE_AGENT_DWF === "0" ? {} : { dynamicWorkflowEnabled: true };
     let sessionId;
+    let confirmedMode = null;
     if (resumeId) {
       // A follow-up must NEVER silently land in a fresh session: resume
       // timeouts (observed live 2026-12-19, sess_07b536c7) used to fall
@@ -621,7 +638,7 @@ export class AgentHost {
           // since we last confirmed one. Cache ONLY what the CLI reports
           // on THIS resume; a stale cached mode must never satisfy the
           // caller's reconcile. Unknown stays null → setMode pre-send.
-          this.sessions.set(resumeId, { mode: actualModeFrom(r) });
+          confirmedMode = actualModeFrom(r);
           captureLevels(r, resumeId);
           sessionId = resumeId;
           lastErr = null;
@@ -659,8 +676,9 @@ export class AgentHost {
       });
       sessionId = r?.sessionId ?? r?.session?.sessionId;
       if (!sessionId) throw new Error("agent-server did not return a sessionId");
-      // create applies the requested mode itself; a reported actual wins
-      this.sessions.set(sessionId, { mode: actualModeFrom(r) ?? mode ?? null });
+      // A requested create mode is not confirmation. If neither create nor
+      // read reports it, the send path will apply it explicitly via setMode.
+      confirmedMode = actualModeFrom(r);
       captureLevels(r, sessionId);
     }
     // session/event delivery is OPT-IN: without a subscription the terminal
@@ -674,26 +692,17 @@ export class AgentHost {
     // freshest runtime truth we have: if the read reports a mode (e.g. the
     // desktop changed it between turns), it overrides our cached value so
     // the caller's pre-send reconcile compares against reality
-    const reported = actualModeFrom(read);
-    if (reported) this.sessions.set(sessionId, { mode: reported });
-    else if (resumeId && sessionId === resumeId) {
-      // Dot round5 P2: neither resume nor read reported a mode — the
-      // actual mode is UNKNOWN, so any cached value is dropped and the
-      // caller must confirm via setMode before sending.
-      this.sessions.set(sessionId, { mode: null });
-    }
+    this.sessions.set(sessionId, { mode: actualModeFrom(read) ?? confirmedMode });
     return { sessionId, resumed: Boolean(resumeId && sessionId === resumeId) };
   }
 
   async setMode(sessionId, mode) {
-    try {
-      await this.client.request("session/setMode", { sessionId, mode });
-    } catch (e) {
-      // transition unconfirmed: forget the cached mode so a retry must
-      // re-apply instead of trusting a stale value
-      if (this.sessions.has(sessionId)) this.sessions.set(sessionId, { mode: null });
-      throw e;
-    }
+    // Until the CLI acknowledges the switch, don't approve using the old
+    // mode. If setMode fails, the caller must retry before it can send.
+    this.sessions.set(sessionId, { mode: null });
+    const result = await this.client.request("session/setMode", { sessionId, mode });
+    const reported = actualModeFrom(result);
+    if (reported && reported !== mode) throw new Error(`CLI reported ${reported} instead of ${mode}`);
     this.sessions.set(sessionId, { mode });
   }
 

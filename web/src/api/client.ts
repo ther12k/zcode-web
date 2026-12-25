@@ -148,6 +148,8 @@ export type SubagentInfo = {
   phase?: string; title?: string; updatedAt?: number; createdAt?: number;
   workedMs?: number; lastTool?: string; lastToolStatus?: string;
 };
+export type PermissionModeInput = "full-access" | "allow-all" | "yolo" | "ask" | "build" | "edit" | "plan";
+
 export type SessionInfo = {
   id: string;
   title: string;
@@ -156,6 +158,8 @@ export type SessionInfo = {
   createdAt: number;
   updatedAt: number;
   subagents?: SubagentInfo[];
+  mode?: string | null;
+  permissionMode?: string | null;
   lastModel?: { providerId: string; modelId: string; variant?: string; mode?: string } | null;
   goal?: { objective: string; status: string; tokensUsed: number; timeUsedSeconds: number; updatedAt: number } | null;
   /** ZWUI-104: server-queued sends waiting on this session (sidebar badge) */
@@ -236,6 +240,7 @@ export type QueuedSend = {
   text: string;
   model: string | null;
   mode: string;
+  permissionMode: string;
   reasoningLevel: string | null;
   createdAt: number;
 };
@@ -265,6 +270,7 @@ export type JobStatus = {
   sessionId: string | null;
   cwd: string;
   mode: string;
+  permissionMode: string;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
@@ -278,6 +284,7 @@ export type ChatAccepted = {
   sessionId: string | null;
   cwd: string;
   mode: string;
+  permissionMode: string;
   model: string | null;
   replayed?: boolean;
   /** ZWUI-101: queued vs started confirmation */
@@ -446,7 +453,7 @@ export class ApiClient {
       body: JSON.stringify({ name, data }),
     });
   }
-  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string; confirmNewSession?: boolean }) {
+  chat(input: { text: string; sessionId?: string | null; cwd?: string; mode?: string; permissionMode?: PermissionModeInput; model?: string; reasoningLevel?: string; attachments?: string[]; requestId: string; confirmNewSession?: boolean }) {
     return this.request<ChatAccepted>("/api/chat", { method: "POST", body: JSON.stringify(input) });
   }
   job(jobId: string) {
@@ -467,11 +474,11 @@ export class ApiClient {
   dismissFailedQueued(jobId: string) {
     return this.request<{ ok: boolean }>(`/api/jobs/${jobId}/failed-queued`, { method: "DELETE" });
   }
-  /** ZWUI-104: edit a still-queued send from the queue panel. */
-  editQueuedSend(jobId: string, text: string) {
+  /** Edit a still-queued send's text and/or permission mode. */
+  editQueuedSend(jobId: string, edit: { text?: string; mode?: string; permissionMode?: PermissionModeInput }) {
     return this.request<{ ok: boolean; queue: QueuedSend[] }>(`/api/jobs/${jobId}/queued`, {
       method: "PATCH",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(edit),
     });
   }
   cancelJob(jobId: string) {

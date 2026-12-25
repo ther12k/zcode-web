@@ -279,6 +279,7 @@ export async function submitRun(key: RunKey, submission: Submission, client: Api
       sessionId: submission.sessionId,
       cwd: submission.cwd,
       mode: submission.mode,
+      permissionMode: submission.mode === "yolo" ? "full-access" : submission.mode === "build" ? "ask" : submission.mode as "plan" | "edit",
       model: submission.model || undefined,
       reasoningLevel: submission.reasoningLevel || undefined,
       attachments: submission.attachments.length

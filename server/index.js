@@ -19,6 +19,7 @@ import { SessionStore } from "./sessions.js";
 import { githubCapability, fetchIssue, fetchComments, validOwner, validRepo } from "./github.js";
 import { ShellManager, shellCapability } from "./shell.js";
 import { defaultReasoningLevel, isSolModel } from "./reasoning-default.mjs";
+import { canonicalPermissionMode, modeFields, parseModeFields } from "./permission-mode.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -787,6 +788,7 @@ async function handleApi(req, res, url) {
       // instead of returning 404 and losing the run's stream identity.
       const liveJob = jobs.activeJobForSession(sessionMatch[1]);
       const lastJob = jobs.lastJobForSession(sessionMatch[1]);
+      const webOnly = !session;
       if (!session && liveJob) {
         session = {
           id: sessionMatch[1],
@@ -834,6 +836,11 @@ async function handleApi(req, res, url) {
         workedMs = store.workedMs(session.id);
         todos = store.todos(session.id);
       }
+      const webJob = liveJob ?? lastJob;
+      // A replacement job can be indexed under the old queue owner as well.
+      // Its permission mode belongs only to the session where it ran.
+      const webMode = webOnly && webJob?.sessionId === session.id ? webJob.mode : null;
+      Object.assign(session, modeFields(session.mode ?? canonicalPermissionMode(session.lastModel?.mode) ?? webMode ?? null));
     } catch (e) {
       const status = e.code === "DB_MISSING" || e.code === "DB_BUSY" ? 503 : 500;
       return sendJson(res, status, { error: e.message, code: e.code });
@@ -1249,6 +1256,9 @@ async function handleApi(req, res, url) {
 
   if (route === "/api/chat" && req.method === "POST") {
     const body = JSON.parse(await readBody(req, 1024 * 1024));
+    if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected a JSON object" });
+    const { mode, error: modeError } = parseModeFields(body, config.allowedModes, { defaultToPlan: true });
+    if (modeError) return sendJson(res, 400, modeError);
     let text = String(body.text || "").trim();
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
     if (!text && hasAttachments) text = "Analyze the attached file(s).";
@@ -1286,20 +1296,6 @@ async function handleApi(req, res, url) {
       }
     }
 
-    // mode is never silently coerced to Build (Dot round1 P2): an explicit
-    // unsupported mode is a 400; omission falls back to the safest mode
-    // (plan), and if plan itself is not allowed the caller must choose.
-    let mode;
-    if (body.mode === undefined || body.mode === null || body.mode === "") {
-      mode = config.allowedModes.includes("plan") ? "plan" : null;
-      if (!mode) {
-        return sendJson(res, 400, { error: "mode is required (no safe default mode is allowed)", code: "BAD_MODE", modes: config.allowedModes });
-      }
-    } else if (config.allowedModes.includes(body.mode)) {
-      mode = body.mode;
-    } else {
-      return sendJson(res, 400, { error: `mode "${body.mode}" is not supported`, code: "BAD_MODE", modes: config.allowedModes });
-    }
     const modelEntry = listModels({ withKeys: true }).find((m) => m.ref === body.model) || null;
     // ZWUI-101: an explicit model choice that does not resolve is an error,
     // never a silent fall-back to the session's previous model
@@ -1370,7 +1366,7 @@ async function handleApi(req, res, url) {
       if (existing) {
         return sendJson(res, 200, {
           jobId: existing.id, sessionId: existing.sessionId, cwd: existing.cwd,
-          mode: existing.mode, model: existing.modelRef || null, replayed: true,
+          ...modeFields(existing.mode), model: existing.modelRef || null, replayed: true,
           status: existing.status, queued: existing.status === "queued",
         });
       }
@@ -1394,7 +1390,7 @@ async function handleApi(req, res, url) {
       });
       job.modelRef = modelEntry?.ref || null;
       return sendJson(res, replayed ? 200 : 202, {
-        jobId: job.id, sessionId: job.sessionId, cwd, mode, model: modelEntry?.ref || null, replayed,
+        jobId: job.id, sessionId: job.sessionId, cwd, ...modeFields(job.mode), model: modelEntry?.ref || null, replayed,
         // ZWUI-101: confirm queued vs started so senders can show it
         status: job.status, queued: !!queued, ...(queued ? { position } : {}),
       });
@@ -1413,7 +1409,7 @@ async function handleApi(req, res, url) {
       status: job.status,
       sessionId: job.sessionId,
       cwd: job.cwd,
-      mode: job.mode,
+      ...modeFields(job.mode),
       model: job.modelRef || null,
       reasoningLevel: job.reasoningLevel || null,
       createdAt: job.createdAt,
@@ -1755,9 +1751,13 @@ async function handleApi(req, res, url) {
   if (queuedEditMatch && req.method === "PATCH") {
     let body;
     try { body = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
-    const text = String(body.text || "").trim();
-    if (!text) return sendJson(res, 400, { error: "text required" });
-    const queue = jobs.editQueued(queuedEditMatch[1], text);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected a JSON object" });
+    const { mode, error: modeError } = parseModeFields(body, config.allowedModes);
+    if (modeError) return sendJson(res, 400, modeError);
+    const text = body.text === undefined ? undefined : String(body.text || "").trim();
+    if (text === "") return sendJson(res, 400, { error: "text required when supplied" });
+    if (text === undefined && mode === undefined) return sendJson(res, 400, { error: "text, mode, or permissionMode is required" });
+    const queue = jobs.editQueued(queuedEditMatch[1], { text, mode });
     if (!queue) return sendJson(res, 404, { error: "queued job not found" });
     return sendJson(res, 200, { ok: true, queue });
   }
