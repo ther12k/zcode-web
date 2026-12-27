@@ -529,8 +529,9 @@ function ChangesTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number 
     return () => { alive = false; };
   }, [cwd, refreshKey]);
 
-  async function showDiff(path: string) {
-    const r = await fetch(`/api/git/diff?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`, { headers: authHeaders() });
+  async function showDiff(path: string, status: string) {
+    const query = new URLSearchParams({ cwd, path, kind: status === "??" ? "untracked" : "tracked" });
+    const r = await fetch(`/api/git/diff?${query}`, { headers: authHeaders() });
     const j = await r.json();
     const parsed = j.diff ? parseUnifiedDiff(j.diff) : null;
     if (parsed) setDiffTarget(parsed);
@@ -565,7 +566,7 @@ function ChangesTab({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number 
           </div>
         )}
         {changed.map((e) => (
-          <button key={e.path} className="diff-file-header" onClick={() => void showDiff(e.path)} title={gitStatusLabel(e.status, true)}>
+          <button key={`${e.status}:${e.path}`} className="diff-file-header" onClick={() => void showDiff(e.path, e.status)} title={gitStatusLabel(e.status, true)}>
             <FileCode2 size={12} />
             <span>{e.path}</span>
             <small className="file-state" aria-label={gitStatusLabel(e.status, true)}>{gitStatusLabel(e.status, false)}</small>

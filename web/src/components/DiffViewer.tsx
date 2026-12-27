@@ -55,7 +55,15 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
   let movedFrom: string | null = null;
   let copyable = true;
   let inHunk = false;
+  let newRegularFile = false;
+  let fileRowStart = 0;
   let a = 0, b = 0;
+  const finishFile = () => {
+    if (newRegularFile && diffGitPath && rows.length === fileRowStart) {
+      path ??= diffGitPath;
+      rows.push({ kind: "hunk", text: "Empty file — no text diff" });
+    }
+  };
   for (const l of diff.split("\n")) {
     const hunk = HUNK_HEADER.exec(l);
     if (hunk) {
@@ -66,6 +74,9 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
       continue;
     }
     if (l.startsWith("diff --git ")) {
+      finishFile();
+      newRegularFile = false;
+      fileRowStart = rows.length;
       inHunk = false; // the next file's headers follow
       const m = GIT_HEADER.exec(l);
       // Without quotes, a filename can itself contain ' b/'. Prefer the
@@ -91,6 +102,8 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
         path ??= diffGitPath;
         rows.push({ kind: "hunk", text: "Binary file — no text diff to display" });
         if (l !== "GIT binary patch") copyable = false;
+      } else if (/^new file mode 100(644|755)$/.test(l)) {
+        newRegularFile = true;
       }
       continue;
     }
@@ -101,6 +114,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
     else if (l.startsWith("\\") || l === "") { /* "\ No newline" / trailing newline */ }
     else { rows.push({ kind: "same", text: l, a, b }); a++; b++; }
   }
+  finishFile();
   return rows.length && path ? { path, hunks: rows, raw: diff, copyable } : null;
 }
 

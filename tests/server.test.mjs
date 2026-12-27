@@ -569,15 +569,16 @@ describe("Changes diff", () => {
     return { repo, git, write, commit };
   }
 
-  async function request(route, cwd, path) {
+  async function request(route, cwd, path, kind) {
     const params = new URLSearchParams({ cwd });
     if (path !== undefined) params.set("path", path);
+    if (kind !== undefined) params.set("kind", kind);
     const r = await fetch(`${BASE}/api/git/${route}?${params}`, { headers: auth });
     return { status: r.status, j: await r.json() };
   }
-  const diff = (cwd, path) => request("diff", cwd, path);
-  async function patch(cwd, path) {
-    const r = await diff(cwd, path);
+  const diff = (cwd, path, kind) => request("diff", cwd, path, kind);
+  async function patch(cwd, path, kind) {
+    const r = await diff(cwd, path, kind);
     assert.equal(r.status, 200, JSON.stringify(r.j));
     return r.j.diff;
   }
@@ -646,6 +647,77 @@ describe("Changes diff", () => {
     for (const magic of [":(top)a.txt", ":(glob)**/*.txt"]) assert.equal((await diff(sub, magic)).status, 404);
     const status = await request("status", sub);
     assert.deepEqual(status.j.entries, [{ status: "M ", path: "[ab].txt" }, { status: " M", path: "a.txt" }]);
+  });
+
+  it("round-trips subdirectory status paths to copyable repo-relative patches", async () => {
+    const { repo, git, write, commit } = initRepo();
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    write("a.txt", "before\n");
+    write("sub/a.txt", "before\n");
+    commit();
+    write("sub/a.txt", "after\n");
+    write("sub/new.txt", "fresh\n");
+    const { status, j } = await request("status", sub);
+    assert.equal(status, 200, JSON.stringify(j));
+    assert.deepEqual(j.entries, [{ status: " M", path: "a.txt" }, { status: "??", path: "new.txt" }]);
+    const tracked = await patch(sub, j.entries[0].path, "tracked");
+    const untracked = await patch(sub, j.entries[1].path, "untracked");
+    assert.match(tracked, /^diff --git a\/sub\/a\.txt b\/sub\/a\.txt$/m);
+    assert.match(untracked, /^diff --git a\/sub\/new\.txt b\/sub\/new\.txt$/m);
+    assert.equal(await patch(sub), tracked);
+    assert.equal((await diff(sub, "new.txt", "tracked")).status, 404);
+    const apply = (cwd, input, ...args) => execFileSync("git", ["apply", "--cached", ...args, "-"], { cwd, input });
+    apply(repo, tracked + untracked, "--check");
+    apply(sub, tracked + untracked);
+    assert.equal(git("show", ":a.txt").toString(), "before\n");
+    assert.equal(git("show", ":sub/a.txt").toString(), "after\n");
+    assert.equal(git("show", ":sub/new.txt").toString(), "fresh\n");
+  });
+
+  it("shows deletion of the original when a staged rename destination is deleted", async () => {
+    const { repo, git, write, commit } = initRepo();
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    write("sub/old name.txt", "original\n");
+    commit();
+    git("mv", "sub/old name.txt", "sub/new name.txt");
+    unlinkSync(join(sub, "new name.txt"));
+    const { status, j } = await request("status", sub);
+    assert.equal(status, 200, JSON.stringify(j));
+    assert.deepEqual(j.entries, [{ status: "RD", path: "new name.txt", origPath: "old name.txt" }]);
+    const p = await patch(sub, j.entries[0].path, "tracked");
+    assert.match(p, /^diff --git a\/sub\/old name\.txt b\/sub\/old name\.txt$/m);
+    assert.match(p, /^deleted file mode /m);
+    assert.match(p, /^-original$/m);
+    assert.doesNotMatch(p, /zcode-no-net-diff/);
+    // Reset the index to the patch's base, then verify the actual net patch.
+    git("reset", "-q", "HEAD");
+    execFileSync("git", ["apply", "--cached", "--check", "-"], { cwd: sub, input: p });
+  });
+
+  it("distinguishes the staged deletion and retained untracked file after rm --cached", async () => {
+    const { repo, git, write, commit } = initRepo();
+    write("a.txt", "original\n");
+    write("tracked.txt", "unchanged\n");
+    write(".gitignore", "ignored.txt\n");
+    commit();
+    git("rm", "--cached", "a.txt");
+    write("a.txt", "retained contents\n");
+    write("ignored.txt", "ignored contents\n");
+    const { status, j } = await request("status", repo);
+    assert.equal(status, 200);
+    assert.deepEqual(j.entries, [{ status: "D ", path: "a.txt" }, { status: "??", path: "a.txt" }]);
+    const deletion = await patch(repo, j.entries[0].path, "tracked");
+    assert.match(deletion, /^deleted file mode /m);
+    assert.match(deletion, /^-original$/m);
+    assert.equal(await patch(repo, "a.txt"), deletion);
+    const addition = await patch(repo, j.entries[1].path, "untracked");
+    assert.match(addition, /^new file mode /m);
+    assert.match(addition, /^\+retained contents$/m);
+    for (const file of ["tracked.txt", "ignored.txt"]) assert.equal((await diff(repo, file, "untracked")).status, 404);
+    assert.equal((await diff(repo, "a.txt", "bogus")).status, 400);
+    assert.equal((await diff(repo, undefined, "untracked")).status, 400);
   });
 
   it("rejects symlinked directory escapes but diffs final symlinks, including to directories", async () => {

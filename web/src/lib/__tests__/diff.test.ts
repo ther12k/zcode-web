@@ -119,10 +119,11 @@ describe("parseUnifiedDiff", () => {
     expect(secondDel.a).toBe(21); // a-side numbering restarts per hunk header
   });
 
-  it("decodes a quoted binary path and does not offer copy for its summary", () => {
+  it("decodes a quoted binary addition and does not offer copy for its summary", () => {
     const bin = String.raw`diff --git "a/caf\303\251.png" "b/caf\303\251.png"
-index 1111111..2222222 100644
-Binary files "a/caf\303\251.png" and "b/caf\303\251.png" differ
+new file mode 100644
+index 0000000..2222222
+Binary files /dev/null and "b/caf\303\251.png" differ
 `;
     const parsed = parseUnifiedDiff(bin)!;
     expect(parsed.path).toBe("café.png");
@@ -148,7 +149,9 @@ Binary files "a/caf\303\251.png" and "b/caf\303\251.png" differ
     expect(parsed.hunks.filter((row) => row.kind === "add")).toHaveLength(2);
     expect(parsed.copyable).toBe(true);
     for (const name of ["GIT binary patch.txt", "GIT-binary-patch.txt"]) {
-      expect(parseUnifiedDiff(`diff --git a/${name} b/${name}\nnew file mode 100644\n`)).toBeNull();
+      expect(parseUnifiedDiff(`diff --git a/${name} b/${name}\nnew file mode 100644\n`)).toMatchObject({
+        path: name, hunks: [{ kind: "hunk", text: "Empty file — no text diff" }], copyable: true,
+      });
     }
   });
 
@@ -163,6 +166,23 @@ ${kind} to "caf\303\251.txt"
       path: "café.txt", hunks: [{ kind: "hunk", text: `${label}: old name.txt → café.txt` }], raw: patch, copyable: true,
     });
     expect(renderToStaticMarkup(createElement(DiffViewerModal, { target: parsed, onClose: () => {} }))).toContain("Copy patch");
+  });
+
+  it("shows a copyable notice for an empty file addition", () => {
+    const dir = mkdtempSync(join(tmpdir(), "zc-diff-empty-"));
+    const name = "café empty.txt";
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
+    git("init", "-q");
+    writeFileSync(join(dir, name), "");
+    git("add", "--", name);
+    const patch = git("-c", "core.quotePath=true", "diff", "--cached", "--no-color").toString();
+    const parsed = parseUnifiedDiff(patch)!;
+    expect(parsed).toEqual({
+      path: name, hunks: [{ kind: "hunk", text: "Empty file — no text diff" }], raw: patch, copyable: true,
+    });
+    expect(renderToStaticMarkup(createElement(DiffViewerModal, { target: parsed, onClose: () => {} }))).toContain("Copy patch");
+    git("rm", "-f", "--", name);
+    execFileSync("git", ["apply", "--check", "-"], { cwd: dir, input: parsed.raw });
   });
 
   it("displays an uncopiable notice for staged and unstaged changes that cancel out", () => {

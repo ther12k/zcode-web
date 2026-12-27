@@ -1790,6 +1790,10 @@ async function handleApi(req, res, url) {
     // process errors and synchronous failures (no detached rejection).
     const cwd = gitApiCwd(url.searchParams.get("cwd"));
     const file = url.searchParams.get("path");
+    const kind = url.searchParams.get("kind");
+    if ((kind !== null && kind !== "tracked" && kind !== "untracked") || (kind === "untracked" && file === null)) {
+      return sendJson(res, 400, { error: "invalid diff kind (untracked requires a path)" });
+    }
     const rel = file === null ? null : normalize(file).replace(/\/+$/, "");
     if (file?.includes("\0") || rel === "" || rel === "." || (rel && (escapesDirectory(rel) || isGitMetadata(rel)))) {
       return sendJson(res, 400, { error: "path must be a non-empty relative path inside the project, outside Git metadata" });
@@ -1801,9 +1805,17 @@ async function handleApi(req, res, url) {
     const abs = rel === null ? null : join(realCwd, rel);
     if (abs) checkDiffParent(realCwd, abs);
 
-    const git = (args, allowedExit) => readOnlyGit(realCwd, args, allowedExit);
-    const worktree = await git(["rev-parse", "--is-inside-work-tree"]);
-    if (worktree.stdout.trim() !== "true") return sendJson(res, 422, { error: "not inside a Git worktree" });
+    const worktree = await readOnlyGit(realCwd, ["rev-parse", "--show-toplevel"]);
+    const root = worktree.stdout.slice(0, -1); // drop the output delimiter, not whitespace in the path
+    const prefix = relative(root, realCwd);
+    if (!isAbsolute(root) || escapesDirectory(prefix) || isGitMetadata(prefix)) {
+      return sendJson(res, 422, { error: "not inside a Git worktree" });
+    }
+    // Select only paths inside cwd, but emit repo-relative patch headers so
+    // git apply can never mistake sub/a.txt for a.txt at the root.
+    const git = (args, allowedExit) => readOnlyGit(root, args, allowedExit);
+    const scope = prefix ? [prefix + sep] : [];
+    const repoPath = rel === null ? null : join(prefix, rel);
     const head = await git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 1);
     let base = head.stdout.trim();
     if (head.code === 1) {
@@ -1816,38 +1828,45 @@ async function handleApi(req, res, url) {
     }
 
     const options = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
-    const net = ["diff", ...options, "--relative", "-M", base];
-    const paths = rel === null ? [] : [rel];
-    if (rel !== null && head.code === 0) {
-      // Detect renames before narrowing the patch to one file; if Git can
-      // see only the destination it reports the entire file as an addition.
-      const { stdout } = await git([...net, "--name-status", "--diff-filter=R", "-z", "--"]);
-      const pairs = stdout.split("\0");
-      for (let i = 0; i < pairs.length - 1; i += 3) {
-        const [, from, to] = pairs.slice(i, i + 3);
-        if (to === rel) { paths.push(from); break; }
+    const net = ["diff", ...options, "--no-relative", "-M", base];
+    const paths = repoPath === null ? scope : [repoPath];
+    let diff = "";
+    if (kind !== "untracked") {
+      if (repoPath !== null && head.code === 0) {
+        // Detect renames before narrowing to one file. If the destination
+        // was deleted in the worktree, only the staged layer pairs the names.
+        const renameSource = async (...args) => {
+          const { stdout } = await git([...net, ...args, "--name-status", "--diff-filter=R", "-z", "--", ...scope]);
+          const pairs = stdout.split("\0");
+          for (let i = 0; i < pairs.length - 1; i += 3) {
+            if (pairs[i + 2] === repoPath) return pairs[i + 1];
+          }
+          return null;
+        };
+        const from = await renameSource() ?? await renameSource("--cached");
+        if (from) paths.push(from);
       }
+      ({ stdout: diff } = await git([...net, "--patch", "--", ...paths]));
     }
-    let { stdout: diff } = await git([...net, "--patch", "--", ...paths]);
-    if (!diff && rel !== null) {
-      const listed = async (...args) => (await git(["ls-files", "-z", ...args, "--", rel])).stdout.split("\0").includes(rel);
-      if (await listed("--others", "--exclude-standard")) {
+    if (!diff && repoPath !== null) {
+      const listed = async (...args) => (await git(["ls-files", "-z", ...args, "--", repoPath])).stdout.split("\0").includes(repoPath);
+      if (kind !== "tracked" && await listed("--others", "--exclude-standard")) {
         checkDiffParent(realCwd, abs);
         const stat = lstatSync(abs, { throwIfNoEntry: false });
-        if (stat?.isSymbolicLink()) diff = untrackedLinkPatch(rel, abs);
+        if (stat?.isSymbolicLink()) diff = untrackedLinkPatch(repoPath, abs);
         else if (stat?.isFile()) {
           // A bare '-' is stdin even after '--' in no-index mode.
-          const ni = await git(["diff", "--no-index", ...options, "--patch", "--", "/dev/null", rel === "-" ? "./-" : rel], 1);
+          const ni = await git(["diff", "--no-index", ...options, "--no-relative", "--patch", "--", "/dev/null", repoPath === "-" ? "./-" : repoPath], 1);
           if (ni.stderr && !ni.stdout) return sendJson(res, 422, { error: ni.stderr.trim() });
           diff = ni.stdout;
-          if (rel === "-") {
+          if (repoPath === "-") {
             // Git apply rejects './-' paths. Correct only patch metadata, not added lines.
             const hunkStart = diff.indexOf("\n@@ ");
             const end = hunkStart < 0 ? diff.length : hunkStart;
             diff = diff.slice(0, end).replaceAll("/./-", "/-") + diff.slice(end);
           }
         } else return sendJson(res, 404, { error: "untracked path is not a file" });
-      } else if (await listed("--cached")) {
+      } else if (kind !== "untracked" && await listed("--cached")) {
         if (head.code === 0) {
           const [staged, unstaged] = await Promise.all([
             git(["diff", ...options, "--quiet", "--cached", base, "--", ...paths], 1),
