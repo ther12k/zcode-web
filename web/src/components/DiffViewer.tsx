@@ -57,7 +57,14 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
     else if (l.startsWith("\\") || l === "") { /* "\ No newline" / trailing newline */ }
     else { rows.push({ kind: "same", text: l, a, b }); a++; b++; }
   }
-  return rows.length && path ? { path, hunks: rows, raw: diff } : null;
+  if (rows.length && path) return { path, hunks: rows, raw: diff };
+  // binary change: no hunks, but the desktop still opens it and says so —
+  // a notice row beats "No diff available" for a real changed file
+  if (/^Binary files .* differ$/m.test(diff) || diff.includes("GIT binary patch")) {
+    const p = path || diffGitPath;
+    if (p) return { path: p, hunks: [{ kind: "hunk", text: "Binary file — no text diff to display" }], raw: diff };
+  }
+  return null;
 }
 
 function CopyButton({ text, label = "Copy patch" }: { text: string; label?: string }) {

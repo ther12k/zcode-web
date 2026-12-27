@@ -559,6 +559,42 @@ describe("ZWUI-106: /api/git/status real numstat (staged + unstaged)", () => {
   });
 });
 
+describe("Changes diff: staged + untracked + rename + containment", () => {
+  it("serves staged-only, untracked all-add, rename, and rejects traversal", async () => {
+    const repo = join(ws, "diffproj");
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t");
+    writeFileSync(join(repo, "a.txt"), "one\n"); writeFileSync(join(repo, "old.txt"), "same\n".repeat(5));
+    git("add", "."); git("commit", "-qm", "init");
+    // staged-only change (unstaged diff is empty — desktop still shows it)
+    writeFileSync(join(repo, "a.txt"), "one\nstaged-line\n"); git("add", "a.txt");
+    // untracked new file
+    writeFileSync(join(repo, "new.txt"), "fresh\nlines\n");
+    // staged rename
+    git("mv", "old.txt", "renamed.txt");
+    const diff = async (path) => {
+      const r = await fetch(`${BASE}/api/git/diff?cwd=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}`, { headers: auth });
+      return { status: r.status, j: await r.json() };
+    };
+    const staged = await diff("a.txt");
+    assert.equal(staged.status, 200);
+    assert.ok(staged.j.diff.includes("+staged-line"), "staged-only diff visible: " + staged.j.diff);
+    const untracked = await diff("new.txt");
+    assert.equal(untracked.status, 200);
+    assert.ok(untracked.j.diff.includes("+fresh") && untracked.j.diff.includes("+lines"), "untracked all-add diff: " + untracked.j.diff);
+    const st = await (await fetch(`${BASE}/api/git/status?cwd=${encodeURIComponent(repo)}`, { headers: auth })).json();
+    const ren = st.entries.find((e) => e.path === "renamed.txt");
+    assert.ok(ren, "rename entry path is the new name: " + JSON.stringify(st.entries));
+    assert.equal(ren.origPath, "old.txt");
+    const renDiff = await diff("renamed.txt");
+    assert.ok(renDiff.j.diff.includes("renamed.txt"), "rename diff resolves: " + renDiff.j.diff);
+    const trav = await diff("../outside.txt");
+    assert.equal(trav.status, 400, "traversal rejected");
+    assert.ok(!JSON.stringify(trav.j).includes("staged-line"));
+  });
+});
+
 describe("T04 safe content path", () => {
   it("serves the SPA shell on deep links", async () => {
     const r = await fetch(`${BASE}/w/demo`);

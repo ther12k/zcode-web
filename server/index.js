@@ -1684,12 +1684,20 @@ async function handleApi(req, res, url) {
     catch (e) { return sendJson(res, 400, { error: e.message }); }
     execFile("git", ["status", "--porcelain"], { cwd, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return sendJson(res, 422, { error: stderr || err.message });
-      const entries = stdout.split("\n").filter(Boolean).map((line) => ({
+      const entries = stdout.split("\n").filter(Boolean).map((line) => {
         // ZWUI-067: keep BOTH XY columns (staged/unstaged) — the UI decodes
         // them into words; trimming collapsed "M " and " M" into one meaning
-        status: line.slice(0, 2),
-        path: line.slice(3),
-      }));
+        const status = line.slice(0, 2);
+        let path = line.slice(3);
+        // rename/copy porcelain is "old -> new": the clickable path must be
+        // the NEW name (the old one no longer exists for the diff fetch)
+        let origPath;
+        if (/[RC]/.test(status) && path.includes(" -> ")) {
+          const [from, to] = path.split(" -> ");
+          origPath = from; path = to;
+        }
+        return origPath ? { status, path, origPath } : { status, path };
+      });
       // ZWUI-106: tracked +/- totals for the desktop's changed-files chip
       // (staged + unstaged numstat; untracked files have no numstat and are
       // counted in entries only — the chip labels this honestly)
@@ -1731,12 +1739,45 @@ async function handleApi(req, res, url) {
     try { cwd = safeCwd(url.searchParams.get("cwd")); }
     catch (e) { return sendJson(res, 400, { error: e.message }); }
     const file = url.searchParams.get("path");
-    const args = ["diff", "--no-color"];
-    if (file) args.push("--", resolve(cwd, "." + sep + file.replace(/^\/+/, "")));
-    execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && !stdout) return sendJson(res, 422, { error: stderr || err.message });
-      return sendJson(res, 200, { cwd, path: file || null, diff: stdout });
+    // containment: the diff target must stay inside cwd — an escaping path
+    // would turn the untracked fallback below into an arbitrary file read
+    let rel = null;
+    if (file) {
+      const abs = resolve(cwd, "." + sep + file.replace(/^\/+/, ""));
+      if (abs !== cwd && !abs.startsWith(cwd + sep)) {
+        return sendJson(res, 400, { error: "path escapes the project directory" });
+      }
+      rel = abs.slice(cwd.length + 1);
+    }
+    const git = (args) => new Promise((done) => {
+      execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+        done({ err, stdout: String(stdout || ""), stderr: String(stderr || "") });
+      });
     });
+    void (async () => {
+      const pathspec = rel ? ["--", rel] : [];
+      // diff against HEAD covers staged + unstaged like the desktop
+      // Changes view (plain `git diff` hid staged-only changes entirely)
+      let r = await git(["diff", "HEAD", "-M", "--no-color", ...pathspec]);
+      if (r.err && !r.stdout) {
+        // unborn HEAD (no commits yet): staged + unstaged concatenated
+        const cached = await git(["diff", "--cached", "-M", "--no-color", ...pathspec]);
+        const work = await git(["diff", "--no-color", ...pathspec]);
+        r = { err: cached.err && work.err ? cached.err : null, stdout: cached.stdout + work.stdout, stderr: cached.stderr };
+      }
+      if (!r.stdout && rel) {
+        // untracked new file: desktop shows it as all-additions; git diff
+        // alone returns nothing. Only for a real file git does not track.
+        const tracked = await git(["ls-files", "--error-unmatch", "--", rel]);
+        const abs = join(cwd, rel);
+        if (tracked.err && existsSync(abs) && statSync(abs).isFile()) {
+          const ni = await git(["diff", "--no-index", "--no-color", "--", "/dev/null", rel]);
+          if (ni.stdout) r = { err: null, stdout: ni.stdout, stderr: "" };
+        }
+      }
+      if (r.err && !r.stdout) return sendJson(res, 422, { error: r.stderr || r.err.message });
+      return sendJson(res, 200, { cwd, path: file || null, diff: r.stdout });
+    })();
     return;
   }
 

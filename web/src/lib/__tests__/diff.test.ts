@@ -116,4 +116,19 @@ describe("parseUnifiedDiff", () => {
     const secondDel = parsed.hunks.filter((r) => r.kind === "del")[1];
     expect(secondDel.a).toBe(21); // a-side numbering restarts per hunk header
   });
+
+  it("binary diff yields a notice row, not null (desktop shows binary state)", () => {
+    const bin = [
+      "diff --git a/logo.png b/logo.png",
+      "index 1111111..2222222 100644",
+      "Binary files a/logo.png and b/logo.png differ",
+      "",
+    ].join("\n");
+    const parsed = parseUnifiedDiff(bin);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.path).toBe("logo.png");
+    expect(parsed!.hunks).toHaveLength(1);
+    expect(parsed!.hunks[0].text).toMatch(/binary/i);
+    expect(parsed!.raw).toBe(bin);
+  });
 });
