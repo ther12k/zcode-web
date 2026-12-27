@@ -12,17 +12,48 @@ import { useMemo, useRef, useState } from "react";
 import { Check, Columns2, Copy, FileCode2, Rows3, X } from "lucide-react";
 import { IconButton, useDialogA11y } from "../ui";
 
-export type ParsedDiff = { path: string; hunks: DiffRow[]; raw: string };
+export type ParsedDiff = { path: string; hunks: DiffRow[]; raw: string; copyable: boolean };
 export type DiffRow = { kind: "same" | "add" | "del" | "hunk"; text: string; a?: number; b?: number };
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-// Parse unified diff text (git format) into rows with line numbers.
-// Returns null when the text carries no hunk at all (e.g. an empty diff).
+const QUOTED_PATH = String.raw`"(?:[^"\\]|\\.)*"`;
+const GIT_HEADER = new RegExp(`^diff --git (${QUOTED_PATH}|a/.+?) (${QUOTED_PATH}|b/.+)$`);
+const QUOTED_TOKEN = new RegExp(`^${QUOTED_PATH}`);
+const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+function decodeGitPath(p: string) {
+  const quoted = QUOTED_TOKEN.exec(p)?.[0];
+  if (!quoted) return p.replace(/\t$/, ""); // Git delimits unquoted paths containing spaces with a tab in ---/+++.
+  // Git quotes UTF-8 *bytes* as octal escapes, not Unicode code points.
+  const chunks = quoted.slice(1, -1).match(/\\(?:[0-7]{3}|.)|[^\\]+/g) ?? [];
+  const bytes = chunks.flatMap((chunk) => {
+    if (!chunk.startsWith("\\")) return Array.from(new TextEncoder().encode(chunk));
+    const escape = chunk.slice(1);
+    return [escape.length === 3 ? parseInt(escape, 8) : C_ESCAPES[escape]];
+  });
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
+}
+
+// Parse Git patches and non-patch change notices into display rows.
 export function parseUnifiedDiff(diff: string): ParsedDiff | null {
+  const canceled = /^zcode-no-net-diff (.+)\n$/.exec(diff);
+  if (canceled) {
+    try {
+      const path: unknown = JSON.parse(canceled[1]);
+      if (typeof path === "string") return {
+        path, hunks: [{ kind: "hunk", text: "Staged and unstaged changes cancel out — no net diff against HEAD" }],
+        raw: diff, copyable: false,
+      };
+    } catch { /* not a valid notice */ }
+  }
+
   const rows: DiffRow[] = [];
   let path: string | null = null;
   let diffGitPath: string | null = null;
+  let oldPath: string | null = null;
+  let movedFrom: string | null = null;
+  let copyable = true;
   let inHunk = false;
   let a = 0, b = 0;
   for (const l of diff.split("\n")) {
@@ -36,18 +67,31 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
     }
     if (l.startsWith("diff --git ")) {
       inHunk = false; // the next file's headers follow
-      // "diff --git a/X b/Y" — the fallback path for deletions, where the
-      // +++ header is /dev/null
-      const m = /^diff --git a\/(.+) b\/(.+)$/.exec(l);
-      if (m) diffGitPath = m[2];
+      const m = GIT_HEADER.exec(l);
+      // Without quotes, a filename can itself contain ' b/'. Prefer the
+      // equal-name split if there is one; renames have their own headers.
+      const samePath = /^diff --git a\/(.+) b\/\1$/.exec(l);
+      diffGitPath = samePath ? samePath[1] : m ? decodeGitPath(m[2]).replace(/^b\//, "") : null;
+      oldPath = movedFrom = null;
       continue;
     }
     if (!inHunk) {
-      if (l.startsWith("+++ ")) {
-        const p = l.replace(/^\+\+\+ b\//, "").replace(/^\+\+\+ /, "");
-        if (!path) path = p === "/dev/null" ? diffGitPath : p;
+      if (l.startsWith("--- ")) {
+        oldPath = decodeGitPath(l.slice(4)).replace(/^a\//, "");
+      } else if (l.startsWith("+++ ")) {
+        const p = decodeGitPath(l.slice(4));
+        path ??= p === "/dev/null" ? oldPath ?? diffGitPath : p.replace(/^b\//, "");
+      } else if (/^(rename|copy) from /.test(l)) {
+        movedFrom = decodeGitPath(l.slice(l.indexOf(" from ") + 6));
+      } else if (/^(rename|copy) to /.test(l)) {
+        const to = decodeGitPath(l.slice(l.indexOf(" to ") + 4));
+        path ??= to;
+        rows.push({ kind: "hunk", text: `${l.startsWith("rename") ? "Renamed" : "Copied"}: ${movedFrom ?? "?"} → ${to}` });
+      } else if (/^Binary files .* differ$/.test(l) || l === "GIT binary patch") {
+        path ??= diffGitPath;
+        rows.push({ kind: "hunk", text: "Binary file — no text diff to display" });
+        if (l !== "GIT binary patch") copyable = false;
       }
-      // ---/index/rename/mode headers and preamble are metadata, not rows
       continue;
     }
     // hunk content: only ' ', '+', '-', '\' prefixes (and the split tail "")
@@ -57,14 +101,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiff | null {
     else if (l.startsWith("\\") || l === "") { /* "\ No newline" / trailing newline */ }
     else { rows.push({ kind: "same", text: l, a, b }); a++; b++; }
   }
-  if (rows.length && path) return { path, hunks: rows, raw: diff };
-  // binary change: no hunks, but the desktop still opens it and says so —
-  // a notice row beats "No diff available" for a real changed file
-  if (/^Binary files .* differ$/m.test(diff) || diff.includes("GIT binary patch")) {
-    const p = path || diffGitPath;
-    if (p) return { path: p, hunks: [{ kind: "hunk", text: "Binary file — no text diff to display" }], raw: diff };
-  }
-  return null;
+  return rows.length && path ? { path, hunks: rows, raw: diff, copyable } : null;
 }
 
 function CopyButton({ text, label = "Copy patch" }: { text: string; label?: string }) {
@@ -139,7 +176,7 @@ export function DiffViewerModal({ target, onClose }: { target: ParsedDiff | null
               <IconButton label="Split view" className={mode === "split" ? "selected" : ""} onClick={() => setMode("split")}><Columns2 size={12} /></IconButton>
             </div>
             {/* the canonical patch, verbatim — an applicable export */}
-            <CopyButton text={target.raw} />
+            {target.copyable && <CopyButton text={target.raw} />}
             <IconButton label="Close diff" onClick={onClose}><X size={15} /></IconButton>
           </div>
         </header>

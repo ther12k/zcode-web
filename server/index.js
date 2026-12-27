@@ -6,9 +6,9 @@ import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, watch, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { JobManager, cliStatus, cliRuntimeStatus, config, uploadsDir, retryTargetDirectory } from "./zcode.js";
@@ -243,6 +243,66 @@ function safeShellCwd(input) {
   try { st = statSync(dir); } catch { throw Object.assign(new Error("cwd does not exist"), { status: 400 }); }
   if (!st.isDirectory()) throw Object.assign(new Error("cwd is not a directory"), { status: 400 });
   return dir;
+}
+
+function gitApiCwd(input) {
+  if (input?.includes("\0")) throw Object.assign(new Error("cwd must not contain NUL"), { status: 400 });
+  return safeCwd(input);
+}
+
+function readOnlyGit(cwd, args, allowedExit = 0) {
+  return new Promise((resolveGit, rejectGit) => {
+    execFile("git", ["--literal-pathspecs", "--no-optional-locks", ...args], {
+      cwd, maxBuffer: 4 * 1024 * 1024, timeout: 5000, killSignal: "SIGKILL",
+    }, (err, stdout, stderr) => {
+      if (err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        return rejectGit(Object.assign(new Error("Git output exceeds 4 MiB"), { status: 413 }));
+      }
+      if (err && err.code !== allowedExit) {
+        return rejectGit(Object.assign(new Error(err.killed ? "Git command timed out" : stderr.trim() || err.message), { status: 422 }));
+      }
+      resolveGit({ stdout, stderr, code: err?.code ?? 0 });
+    });
+  });
+}
+
+const escapesDirectory = (rel) => isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep);
+const isGitMetadata = (rel) => rel.split(sep).includes(".git");
+
+function checkDiffParent(cwd, abs) {
+  // Check the real parent, not the final component: symlinks themselves
+  // are diffable. A tracked deletion may have missing parent directories.
+  for (let dir = dirname(abs); ; dir = dirname(dir)) {
+    let realDir;
+    try { realDir = realpathSync(dir); }
+    catch (err) {
+      if (dir !== cwd && err.code === "ENOTDIR") continue;
+      if (dir !== cwd && err.code === "ENOENT" && !lstatSync(dir, { throwIfNoEntry: false })) continue;
+      throw Object.assign(new Error("cannot resolve the diff directory"), { status: 400 });
+    }
+    const rel = relative(cwd, realDir);
+    if (escapesDirectory(rel) || isGitMetadata(rel)) {
+      throw Object.assign(new Error("diff directory is outside the project or inside Git metadata"), { status: 400 });
+    }
+    return;
+  }
+}
+
+function untrackedLinkPatch(rel, abs) {
+  // --no-index can follow a symlink *to a directory* when it pairs the
+  // operands (looking for <link>/null). Diff only the link text ourselves.
+  const quote = (p) => '"' + Array.from(Buffer.from(p), (b) =>
+    b < 32 || b > 126 || b === 34 || b === 92 ? "\\" + b.toString(8).padStart(3, "0") : String.fromCharCode(b)
+  ).join("") + '"';
+  const from = quote(`a/${rel}`), to = quote(`b/${rel}`);
+  const heading = `diff --git ${from} ${to}\nnew file mode 120000\n`;
+  const bytes = readlinkSync(abs, { encoding: "buffer" });
+  const target = bytes.toString("utf8");
+  if (!Buffer.from(target).equals(bytes)) return heading + `Binary files /dev/null and ${to} differ\n`;
+  const newline = target.endsWith("\n");
+  const lines = (newline ? target.slice(0, -1) : target).split("\n");
+  return heading + `--- /dev/null\n+++ ${to}\n@@ -0,0 +1,${lines.length} @@\n`
+    + lines.map((line) => `+${line}\n`).join("") + (newline ? "" : "\\ No newline at end of file\n");
 }
 
 const MIME = {
@@ -1679,106 +1739,125 @@ async function handleApi(req, res, url) {
     if (process.env.ZCODE_ENABLE_GIT !== "1") {
       return sendJson(res, 403, { error: "git API disabled (set ZCODE_ENABLE_GIT=1)" });
     }
-    let cwd;
-    try { cwd = safeCwd(url.searchParams.get("cwd")); }
-    catch (e) { return sendJson(res, 400, { error: e.message }); }
-    execFile("git", ["status", "--porcelain"], { cwd, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) return sendJson(res, 422, { error: stderr || err.message });
-      const entries = stdout.split("\n").filter(Boolean).map((line) => {
-        // ZWUI-067: keep BOTH XY columns (staged/unstaged) — the UI decodes
-        // them into words; trimming collapsed "M " and " M" into one meaning
-        const status = line.slice(0, 2);
-        let path = line.slice(3);
-        // rename/copy porcelain is "old -> new": the clickable path must be
-        // the NEW name (the old one no longer exists for the diff fetch)
-        let origPath;
-        if (/[RC]/.test(status) && path.includes(" -> ")) {
-          const [from, to] = path.split(" -> ");
-          origPath = from; path = to;
-        }
-        return origPath ? { status, path, origPath } : { status, path };
-      });
-      // ZWUI-106: tracked +/- totals for the desktop's changed-files chip
-      // (staged + unstaged numstat; untracked files have no numstat and are
-      // counted in entries only — the chip labels this honestly)
-      const numstat = (args) => new Promise((resolveStats) => {
-        execFile("git", args, { cwd, maxBuffer: 1024 * 1024 }, (e, out) => {
-          if (e) return resolveStats(null);
-          let insertions = 0, deletions = 0;
-          for (const line of String(out).split("\n").filter(Boolean)) {
-            const [add, del] = line.split("\t");
-            insertions += Number(add) || 0;
-            deletions += Number(del) || 0;
-          }
-          resolveStats({ insertions, deletions });
-        });
-      });
-      Promise.all([numstat(["diff", "--numstat"]), numstat(["diff", "--cached", "--numstat"])]).then(([unstaged, staged]) => {
-        const stats = unstaged && staged
-          ? { insertions: unstaged.insertions + staged.insertions, deletions: unstaged.deletions + staged.deletions }
-          : null;
-        execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd }, (e2, branch) => {
-          // the origin remote binds bare #N references to a repository
-          // (issue resolution rule: never guess a repo for a bare number)
-          execFile("git", ["remote", "get-url", "origin"], { cwd }, (e3, rurl) => {
-            return sendJson(res, 200, {
-              cwd, entries, stats, branch: e2 ? null : String(branch).trim(),
-              remote: e3 ? null : parseGitRemote(String(rurl).trim()),
-            });
-          });
-        });
-      });
+    const cwd = gitApiCwd(url.searchParams.get("cwd"));
+    const git = (args) => readOnlyGit(cwd, args);
+    const [{ stdout }, { stdout: prefix }] = await Promise.all([
+      git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]),
+      git(["rev-parse", "--show-prefix"]),
+    ]);
+    // Porcelain paths are root-relative even from a subdirectory. Return
+    // paths relative to the requested cwd so a click can pass them back.
+    const prefixLength = prefix.slice(0, -1).length;
+    const records = stdout.split("\0");
+    const entries = [];
+    for (let i = 0; i < records.length - 1; i++) {
+      const status = records[i].slice(0, 2);
+      const path = records[i].slice(3 + prefixLength);
+      // With -z the destination comes first, followed by a separate source.
+      const origPath = /[RC]/.test(status) ? records[++i].slice(prefixLength) : undefined;
+      entries.push(origPath === undefined ? { status, path } : { status, path, origPath });
+    }
+    // ZWUI-106: sum the staged and unstaged tracked line counts as before.
+    const numstat = async (...args) => {
+      const result = await git(["diff", "--relative", "--no-ext-diff", "--no-textconv", "--numstat", ...args]).catch(() => null);
+      if (!result) return null;
+      let insertions = 0, deletions = 0;
+      for (const line of result.stdout.split("\n")) {
+        const [add, del] = line.split("\t");
+        insertions += Number(add) || 0;
+        deletions += Number(del) || 0;
+      }
+      return { insertions, deletions };
+    };
+    const [unstaged, staged, branch, remote] = await Promise.all([
+      numstat(), numstat("--cached"),
+      git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => null),
+      git(["remote", "get-url", "origin"]).catch(() => null),
+    ]);
+    const stats = unstaged && staged
+      ? { insertions: unstaged.insertions + staged.insertions, deletions: unstaged.deletions + staged.deletions }
+      : null;
+    return sendJson(res, 200, {
+      cwd, entries, stats, branch: branch?.stdout.trim() ?? null,
+      remote: remote ? parseGitRemote(remote.stdout.trim()) : null,
     });
-    return;
   }
   if (route === "/api/git/diff" && req.method === "GET") {
     if (process.env.ZCODE_ENABLE_GIT !== "1") {
       return sendJson(res, 403, { error: "git API disabled (set ZCODE_ENABLE_GIT=1)" });
     }
-    let cwd;
-    try { cwd = safeCwd(url.searchParams.get("cwd")); }
-    catch (e) { return sendJson(res, 400, { error: e.message }); }
+    // Await Git here so the HTTP handler's try/catch handles both child
+    // process errors and synchronous failures (no detached rejection).
+    const cwd = gitApiCwd(url.searchParams.get("cwd"));
     const file = url.searchParams.get("path");
-    // containment: the diff target must stay inside cwd — an escaping path
-    // would turn the untracked fallback below into an arbitrary file read
-    let rel = null;
-    if (file) {
-      const abs = resolve(cwd, "." + sep + file.replace(/^\/+/, ""));
-      if (abs !== cwd && !abs.startsWith(cwd + sep)) {
-        return sendJson(res, 400, { error: "path escapes the project directory" });
-      }
-      rel = abs.slice(cwd.length + 1);
+    const rel = file === null ? null : normalize(file).replace(/\/+$/, "");
+    if (file?.includes("\0") || rel === "" || rel === "." || (rel && (escapesDirectory(rel) || isGitMetadata(rel)))) {
+      return sendJson(res, 400, { error: "path must be a non-empty relative path inside the project, outside Git metadata" });
     }
-    const git = (args) => new Promise((done) => {
-      execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-        done({ err, stdout: String(stdout || ""), stderr: String(stderr || "") });
-      });
-    });
-    void (async () => {
-      const pathspec = rel ? ["--", rel] : [];
-      // diff against HEAD covers staged + unstaged like the desktop
-      // Changes view (plain `git diff` hid staged-only changes entirely)
-      let r = await git(["diff", "HEAD", "-M", "--no-color", ...pathspec]);
-      if (r.err && !r.stdout) {
-        // unborn HEAD (no commits yet): staged + unstaged concatenated
-        const cached = await git(["diff", "--cached", "-M", "--no-color", ...pathspec]);
-        const work = await git(["diff", "--no-color", ...pathspec]);
-        r = { err: cached.err && work.err ? cached.err : null, stdout: cached.stdout + work.stdout, stderr: cached.stderr };
+    let realCwd;
+    try { realCwd = realpathSync(cwd); }
+    catch { return sendJson(res, 400, { error: "cannot resolve the project directory" }); }
+    if (!insideAllowedRoots(realCwd)) return sendJson(res, 400, { error: "invalid project directory" });
+    const abs = rel === null ? null : join(realCwd, rel);
+    if (abs) checkDiffParent(realCwd, abs);
+
+    const git = (args, allowedExit) => readOnlyGit(realCwd, args, allowedExit);
+    const worktree = await git(["rev-parse", "--is-inside-work-tree"]);
+    if (worktree.stdout.trim() !== "true") return sendJson(res, 422, { error: "not inside a Git worktree" });
+    const head = await git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 1);
+    let base = head.stdout.trim();
+    if (head.code === 1) {
+      // A missing checked-out branch is unborn; a broken ref or missing
+      // object is not. Do not turn arbitrary Git errors into untracked reads.
+      const ref = (await git(["symbolic-ref", "HEAD"])).stdout.trim();
+      const existing = await git(["for-each-ref", "--format=%(refname)", "--", ref]);
+      if (existing.stdout || existing.stderr) return sendJson(res, 422, { error: "cannot resolve Git HEAD" });
+      base = (await git(["hash-object", "-t", "tree", "/dev/null"])).stdout.trim();
+    }
+
+    const options = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+    const net = ["diff", ...options, "--relative", "-M", base];
+    const paths = rel === null ? [] : [rel];
+    if (rel !== null && head.code === 0) {
+      // Detect renames before narrowing the patch to one file; if Git can
+      // see only the destination it reports the entire file as an addition.
+      const { stdout } = await git([...net, "--name-status", "--diff-filter=R", "-z", "--"]);
+      const pairs = stdout.split("\0");
+      for (let i = 0; i < pairs.length - 1; i += 3) {
+        const [, from, to] = pairs.slice(i, i + 3);
+        if (to === rel) { paths.push(from); break; }
       }
-      if (!r.stdout && rel) {
-        // untracked new file: desktop shows it as all-additions; git diff
-        // alone returns nothing. Only for a real file git does not track.
-        const tracked = await git(["ls-files", "--error-unmatch", "--", rel]);
-        const abs = join(cwd, rel);
-        if (tracked.err && existsSync(abs) && statSync(abs).isFile()) {
-          const ni = await git(["diff", "--no-index", "--no-color", "--", "/dev/null", rel]);
-          if (ni.stdout) r = { err: null, stdout: ni.stdout, stderr: "" };
+    }
+    let { stdout: diff } = await git([...net, "--patch", "--", ...paths]);
+    if (!diff && rel !== null) {
+      const listed = async (...args) => (await git(["ls-files", "-z", ...args, "--", rel])).stdout.split("\0").includes(rel);
+      if (await listed("--others", "--exclude-standard")) {
+        checkDiffParent(realCwd, abs);
+        const stat = lstatSync(abs, { throwIfNoEntry: false });
+        if (stat?.isSymbolicLink()) diff = untrackedLinkPatch(rel, abs);
+        else if (stat?.isFile()) {
+          // A bare '-' is stdin even after '--' in no-index mode.
+          const ni = await git(["diff", "--no-index", ...options, "--patch", "--", "/dev/null", rel === "-" ? "./-" : rel], 1);
+          if (ni.stderr && !ni.stdout) return sendJson(res, 422, { error: ni.stderr.trim() });
+          diff = ni.stdout;
+          if (rel === "-") {
+            // Git apply rejects './-' paths. Correct only patch metadata, not added lines.
+            const hunkStart = diff.indexOf("\n@@ ");
+            const end = hunkStart < 0 ? diff.length : hunkStart;
+            diff = diff.slice(0, end).replaceAll("/./-", "/-") + diff.slice(end);
+          }
+        } else return sendJson(res, 404, { error: "untracked path is not a file" });
+      } else if (await listed("--cached")) {
+        if (head.code === 0) {
+          const [staged, unstaged] = await Promise.all([
+            git(["diff", ...options, "--quiet", "--cached", base, "--", ...paths], 1),
+            git(["diff", ...options, "--quiet", "--", ...paths], 1),
+          ]);
+          if (staged.code === 1 && unstaged.code === 1) diff = `zcode-no-net-diff ${JSON.stringify(rel)}\n`;
         }
-      }
-      if (r.err && !r.stdout) return sendJson(res, 422, { error: r.stderr || r.err.message });
-      return sendJson(res, 200, { cwd, path: file || null, diff: r.stdout });
-    })();
-    return;
+      } else return sendJson(res, 404, { error: "path is not tracked or is not an unignored file" });
+    }
+    return sendJson(res, 200, { cwd, path: file, diff });
   }
 
   const cancelMatch = route.match(/^\/api\/jobs\/([0-9a-f-]+)\/cancel$/);

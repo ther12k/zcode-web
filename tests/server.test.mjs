@@ -559,39 +559,176 @@ describe("ZWUI-106: /api/git/status real numstat (staged + unstaged)", () => {
   });
 });
 
-describe("Changes diff: staged + untracked + rename + containment", () => {
-  it("serves staged-only, untracked all-add, rename, and rejects traversal", async () => {
-    const repo = join(ws, "diffproj");
-    mkdirSync(repo, { recursive: true });
+describe("Changes diff", () => {
+  function initRepo() {
+    const repo = mkdtempSync(join(ws, "diffproj-"));
     const git = (...args) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
     git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t");
-    writeFileSync(join(repo, "a.txt"), "one\n"); writeFileSync(join(repo, "old.txt"), "same\n".repeat(5));
-    git("add", "."); git("commit", "-qm", "init");
-    // staged-only change (unstaged diff is empty — desktop still shows it)
-    writeFileSync(join(repo, "a.txt"), "one\nstaged-line\n"); git("add", "a.txt");
-    // untracked new file
-    writeFileSync(join(repo, "new.txt"), "fresh\nlines\n");
-    // staged rename
-    git("mv", "old.txt", "renamed.txt");
-    const diff = async (path) => {
-      const r = await fetch(`${BASE}/api/git/diff?cwd=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}`, { headers: auth });
-      return { status: r.status, j: await r.json() };
-    };
-    const staged = await diff("a.txt");
-    assert.equal(staged.status, 200);
-    assert.ok(staged.j.diff.includes("+staged-line"), "staged-only diff visible: " + staged.j.diff);
-    const untracked = await diff("new.txt");
-    assert.equal(untracked.status, 200);
-    assert.ok(untracked.j.diff.includes("+fresh") && untracked.j.diff.includes("+lines"), "untracked all-add diff: " + untracked.j.diff);
-    const st = await (await fetch(`${BASE}/api/git/status?cwd=${encodeURIComponent(repo)}`, { headers: auth })).json();
-    const ren = st.entries.find((e) => e.path === "renamed.txt");
-    assert.ok(ren, "rename entry path is the new name: " + JSON.stringify(st.entries));
-    assert.equal(ren.origPath, "old.txt");
-    const renDiff = await diff("renamed.txt");
-    assert.ok(renDiff.j.diff.includes("renamed.txt"), "rename diff resolves: " + renDiff.j.diff);
-    const trav = await diff("../outside.txt");
-    assert.equal(trav.status, 400, "traversal rejected");
-    assert.ok(!JSON.stringify(trav.j).includes("staged-line"));
+    const write = (path, contents) => writeFileSync(join(repo, path), contents);
+    const commit = () => { git("add", "."); git("commit", "-qm", "init"); };
+    return { repo, git, write, commit };
+  }
+
+  async function request(route, cwd, path) {
+    const params = new URLSearchParams({ cwd });
+    if (path !== undefined) params.set("path", path);
+    const r = await fetch(`${BASE}/api/git/${route}?${params}`, { headers: auth });
+    return { status: r.status, j: await r.json() };
+  }
+  const diff = (cwd, path) => request("diff", cwd, path);
+  async function patch(cwd, path) {
+    const r = await diff(cwd, path);
+    assert.equal(r.status, 200, JSON.stringify(r.j));
+    return r.j.diff;
+  }
+
+  it("serves staged-only edits, tracked deletions, and untracked files; rejects traversal", async () => {
+    const { repo, git, write, commit } = initRepo();
+    mkdirSync(join(repo, "gone"));
+    write("gone/file.txt", "deleted\n");
+    write("a.txt", "one\n");
+    commit();
+    rmSync(join(repo, "gone"), { recursive: true });
+    write("a.txt", "one\nstaged-line\n"); git("add", "a.txt");
+    write("new.txt", "fresh\nlines\n");
+    write("café.png", Buffer.from([0, 1, 2]));
+    assert.match(await patch(repo, "a.txt"), /^\+staged-line$/m);
+    assert.match(await patch(repo, "gone/file.txt"), /^-deleted$/m);
+    assert.match(await patch(repo, "new.txt"), /^\+fresh\n\+lines$/m);
+    assert.match(await patch(repo, "café.png"), /^Binary files .* differ$/m);
+    assert.equal((await diff(repo, "../outside.txt")).status, 400);
+  });
+
+  it("round-trips porcelain paths and shows a rename plus only its edit", async () => {
+    const { repo, git, write, commit } = initRepo();
+    const from = "café -> old name.txt", to = "résumé -> new name.txt";
+    const original = "same line\n".repeat(8);
+    write(from, original);
+    commit();
+    git("mv", "--", from, to);
+    mkdirSync(join(repo, "new dir"));
+    const untracked = 'new dir/日本語 "file".txt';
+    write(untracked, "fresh\n");
+    const status = await request("status", repo);
+    assert.equal(status.status, 200);
+    assert.deepEqual(status.j.entries, [
+      { status: "R ", path: to, origPath: from },
+      { status: "??", path: untracked },
+    ]);
+    assert.match(await patch(repo, status.j.entries[1].path), /^\+fresh$/m);
+    const pure = await patch(repo, status.j.entries[0].path);
+    assert.match(pure, /^similarity index 100%\nrename from .*\nrename to /m);
+    assert.doesNotMatch(pure, /^@@/m);
+    write(to, original + "one small edit\n");
+    const edited = await patch(repo, to);
+    assert.match(edited, /^rename from .*\nrename to /m);
+    assert.deepEqual(edited.match(/^\+(?!\+\+ ).*$/gm), ["+one small edit"]);
+    assert.doesNotMatch(edited, /^new file mode /m);
+  });
+
+  it("treats paths literally and keeps a subdirectory request scoped", async () => {
+    const { repo, git, write, commit } = initRepo();
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    write("a.txt", "before\n");
+    write("sub/[ab].txt", "brackets\n");
+    write("sub/a.txt", "before\n");
+    commit();
+    write("a.txt", "outside\n");
+    write("sub/a.txt", "other\n");
+    write("sub/[ab].txt", "literal\n");
+    git("--literal-pathspecs", "add", "sub/[ab].txt");
+    const p = await patch(sub, "[ab].txt");
+    assert.match(p, /^\+literal$/m);
+    assert.doesNotMatch(p, /outside|other/);
+    assert.doesNotMatch(await patch(sub), /outside/);
+    for (const invalid of ["", ".", "./", "../a.txt"]) assert.equal((await diff(sub, invalid)).status, 400);
+    for (const magic of [":(top)a.txt", ":(glob)**/*.txt"]) assert.equal((await diff(sub, magic)).status, 404);
+    const status = await request("status", sub);
+    assert.deepEqual(status.j.entries, [{ status: "M ", path: "[ab].txt" }, { status: " M", path: "a.txt" }]);
+  });
+
+  it("rejects symlinked directory escapes but diffs final symlinks, including to directories", async () => {
+    const { repo } = initRepo();
+    const outside = mkdtempSync(join(tmpdir(), "zc-diff-outside-"));
+    try {
+      writeFileSync(join(outside, "null"), "outside-secret\n");
+      const alias = `${repo}-alias`;
+      symlinkSync(repo, alias, "dir");
+      symlinkSync(outside, join(repo, "escape"), "dir");
+      symlinkSync(join(outside, "null"), join(repo, "file-link"));
+      const escaped = await diff(alias, "escape/null");
+      assert.equal(escaped.status, 400);
+      assert.doesNotMatch(JSON.stringify(escaped.j), /outside-secret/);
+      for (const [link, target] of [["escape", outside], ["file-link", join(outside, "null")]]) {
+        const p = await patch(alias, link);
+        assert.match(p, /^new file mode 120000$/m);
+        assert.ok(p.includes(`\n+${target}\n`));
+        assert.doesNotMatch(p, /outside-secret/);
+      }
+    } finally { rmSync(outside, { recursive: true }); }
+  });
+
+  it("rejects NUL in path or cwd without taking down the server", async () => {
+    const { repo, write } = initRepo();
+    write("ok", "still alive\n");
+    assert.equal((await diff(repo, "bad\0path")).status, 400);
+    assert.equal((await diff(`${repo}\0`, "ok")).status, 400);
+    assert.equal((await request("status", `${repo}\0`)).status, 400);
+    assert.match(await patch(repo, "ok"), /^\+still alive$/m);
+  });
+
+  it("rejects non-repos, ignored files, .git metadata, and broken HEAD", async () => {
+    const dir = mkdtempSync(join(ws, "diff-not-a-repo-"));
+    writeFileSync(join(dir, "file"), "private contents\n");
+    const { repo, git, write } = initRepo();
+    write(".gitignore", "ignored\n");
+    write("ignored", "private contents\n");
+    write("untracked", "private contents\n");
+    const ref = git("symbolic-ref", "HEAD").toString().trim();
+    write(`.git/${ref}`, "1".repeat(40) + "\n"); // ref exists but its object does not
+    for (const [cwd, path, code] of [[dir, "file", 422], [repo, "untracked", 422], [repo, ".git/config", 400]]) {
+      const r = await diff(cwd, path);
+      assert.equal(r.status, code, JSON.stringify(r.j));
+      assert.doesNotMatch(JSON.stringify(r.j), /private contents/);
+    }
+    unlinkSync(join(repo, ".git", ref));
+    assert.equal((await diff(repo, "ignored")).status, 404);
+  });
+
+  it("rejects oversized diffs and handles '-' as a filename", async () => {
+    const { repo, git, write } = initRepo();
+    write("large", "x".repeat(4 * 1024 * 1024 + 1));
+    write("-", "not stdin\n");
+    assert.equal((await diff(repo, "large")).status, 413);
+    git("add", "large");
+    assert.equal((await diff(repo, "large")).status, 413);
+    const dash = await patch(repo, "-");
+    assert.match(dash, /^diff --git a\/- b\/-$/m);
+    assert.match(dash, /^\+not stdin$/m);
+  });
+
+  it("explains staged and unstaged edits that cancel out against HEAD", async () => {
+    const { repo, git, write, commit } = initRepo();
+    write("cancel.txt", "original\n");
+    commit();
+    write("cancel.txt", "staged\n");
+    git("add", "cancel.txt");
+    write("cancel.txt", "original\n");
+    assert.equal(await patch(repo, "cancel.txt"), 'zcode-no-net-diff "cancel.txt"\n');
+  });
+
+  it("shows a single net patch from the empty tree on an unborn branch", async () => {
+    const { repo, git, write } = initRepo();
+    write("gone", "staged then deleted\n");
+    write("kept", "still staged\n");
+    git("add", ".");
+    unlinkSync(join(repo, "gone"));
+    assert.equal(await patch(repo, "gone"), "");
+    const net = await patch(repo);
+    assert.equal(net, await patch(repo, "kept"));
+    assert.match(net, /^\+still staged$/m);
+    assert.doesNotMatch(net, /gone|staged then deleted/);
   });
 });
 

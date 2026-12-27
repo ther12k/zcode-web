@@ -1,11 +1,13 @@
 // ZWUI-045: the diff parser must not hide real changes, and "Copy patch"
 // must export bytes git accepts.
 import { describe, it, expect } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseUnifiedDiff } from "../../components/DiffViewer";
+import { DiffViewerModal, parseUnifiedDiff } from "../../components/DiffViewer";
 
 // Build a REAL git patch: repo + file v1 → commit → file v2 → `git diff`.
 function makePatch(before: string, after: string): string {
@@ -117,18 +119,56 @@ describe("parseUnifiedDiff", () => {
     expect(secondDel.a).toBe(21); // a-side numbering restarts per hunk header
   });
 
-  it("binary diff yields a notice row, not null (desktop shows binary state)", () => {
-    const bin = [
-      "diff --git a/logo.png b/logo.png",
-      "index 1111111..2222222 100644",
-      "Binary files a/logo.png and b/logo.png differ",
-      "",
-    ].join("\n");
-    const parsed = parseUnifiedDiff(bin);
-    expect(parsed).not.toBeNull();
-    expect(parsed!.path).toBe("logo.png");
-    expect(parsed!.hunks).toHaveLength(1);
-    expect(parsed!.hunks[0].text).toMatch(/binary/i);
-    expect(parsed!.raw).toBe(bin);
+  it("decodes a quoted binary path and does not offer copy for its summary", () => {
+    const bin = String.raw`diff --git "a/caf\303\251.png" "b/caf\303\251.png"
+index 1111111..2222222 100644
+Binary files "a/caf\303\251.png" and "b/caf\303\251.png" differ
+`;
+    const parsed = parseUnifiedDiff(bin)!;
+    expect(parsed.path).toBe("café.png");
+    expect(parsed.hunks).toHaveLength(1);
+    expect(parsed.hunks[0].text).toMatch(/binary/i);
+    expect(parsed.raw).toBe(bin);
+    expect(parsed.copyable).toBe(false);
+    expect(renderToStaticMarkup(createElement(DiffViewerModal, { target: parsed, onClose: () => {} }))).not.toContain("Copy patch");
+    const full = bin.replace(/^Binary files .* differ$/m, "GIT binary patch\nliteral 1\nKc${Nk00031KmY&\n");
+    expect(parseUnifiedDiff(full)).toMatchObject({ path: "café.png", raw: full, copyable: true });
+  });
+
+  it("decodes +++ paths and does not treat filenames or hunk text as binary markers", () => {
+    const text = String.raw`diff --git "a/caf\303\251.txt" "b/caf\303\251.txt"
+--- "a/caf\303\251.txt"
++++ "b/caf\303\251.txt"
+@@ -0,0 +1,2 @@
++GIT binary patch
++Binary files a/a and b/a differ
+`;
+    const parsed = parseUnifiedDiff(text)!;
+    expect(parsed.path).toBe("café.txt");
+    expect(parsed.hunks.filter((row) => row.kind === "add")).toHaveLength(2);
+    expect(parsed.copyable).toBe(true);
+    for (const name of ["GIT binary patch.txt", "GIT-binary-patch.txt"]) {
+      expect(parseUnifiedDiff(`diff --git a/${name} b/${name}\nnew file mode 100644\n`)).toBeNull();
+    }
+  });
+
+  it.each([["rename", "Renamed"], ["copy", "Copied"]])("displays pure %s metadata and keeps its patch copyable", (kind, label) => {
+    const patch = String.raw`diff --git a/old name.txt "b/caf\303\251.txt"
+similarity index 100%
+${kind} from old name.txt
+${kind} to "caf\303\251.txt"
+`;
+    const parsed = parseUnifiedDiff(patch)!;
+    expect(parsed).toEqual({
+      path: "café.txt", hunks: [{ kind: "hunk", text: `${label}: old name.txt → café.txt` }], raw: patch, copyable: true,
+    });
+    expect(renderToStaticMarkup(createElement(DiffViewerModal, { target: parsed, onClose: () => {} }))).toContain("Copy patch");
+  });
+
+  it("displays an uncopiable notice for staged and unstaged changes that cancel out", () => {
+    const parsed = parseUnifiedDiff(`zcode-no-net-diff ${JSON.stringify('file "name".txt')}\n`)!;
+    expect(parsed.path).toBe('file "name".txt');
+    expect(parsed.hunks[0].text).toMatch(/cancel out.*HEAD/);
+    expect(parsed.copyable).toBe(false);
   });
 });
